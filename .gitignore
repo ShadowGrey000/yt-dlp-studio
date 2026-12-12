@@ -1,0 +1,27 @@
+# Bundled third-party runtimes & heavy binaries (ship via GitHub Releases instead)
+runtime/
+tools/*
+!tools/Choose Folder.exe
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local runtime state & secrets (never commit tokens or user settings)
+.ytdlp-studio.json
+connection.json
+app.lock
+launch-error.txt
+sessions/
+Studio.html
+*.tmp
+
+# OS & editor files
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
