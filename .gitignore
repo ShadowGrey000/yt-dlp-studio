@@ -1,9 +1,14 @@
+# Rust build artifacts & compiled executables
+target/
+yt-dlp-studio.exe
+yt-dlp-studio-native-host.exe
+
 # Bundled third-party runtimes & heavy binaries (ship via GitHub Releases instead)
 runtime/
 tools/*
-!tools/Choose Folder.exe
 !tools/download-tools.cmd
 dist/
+backups/
 
 # Python caches & virtual environments
 __pycache__/
@@ -20,6 +25,8 @@ launch-error.txt
 sessions/
 Studio.html
 *.tmp
+*.part
+*.ytdl
 
 # OS & editor files
 Thumbs.db

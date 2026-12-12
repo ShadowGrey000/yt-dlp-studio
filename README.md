@@ -1,129 +1,110 @@
-# yt-dlp Studio
+# yt-dlp Studio v4.0.0 (Native Rust Edition)
 
-A local, authenticated desktop UI and Chrome/Edge browser extension for [`yt-dlp`](https://github.com/yt-dlp/yt-dlp). Generate commands or run downloads directly in the background with live progress, FFmpeg post-processing, clipping, subtitles, SponsorBlock, and browser cookie support—without leaving permanent background services or startup entries running.
+A **100% native Rust** desktop GUI, local authenticated download engine, queue manager, and Chrome/Edge Native Messaging host for [`yt-dlp`](https://github.com/yt-dlp/yt-dlp). Generate PowerShell/CMD commands or run concurrent downloads with live progress, FFmpeg post-processing, clipping, subtitles, SponsorBlock, and browser cookie support—with **zero browser window dependency** and **no Python runtime required for the app**.
 
-![yt-dlp Studio — Main Downloader View](Pics/main.png)
+## What’s New in v4.0.0
 
-## Screenshots
-
-| Advanced Options (Location, Subtitles, Clips & Cookies) | Setup & Extension View |
-| :---: | :---: |
-| ![Advanced options](Pics/2.png) | ![Setup and extension](Pics/3.png) |
-
-<details>
-<summary>Chrome / Edge Browser Extension Popup</summary>
-
-<br>
-
-![Browser extension popup](Pics/ext.png)
-
-</details>
-
-## Features
-
-- **Visual Command Builder & Downloader** — Configure video/audio format, resolution, container, compatibility (`h264`/`aac`), playlists, clip ranges (`--download-sections`), subtitles, metadata/thumbnails/chapters, SponsorBlock, and browser cookies.
-- **On-Demand Local Helper** — Starts invisibly when you open the desktop app or browser extension and exits automatically once windows close and active downloads finish.
-- **Local-Only & Authenticated** — Binds strictly to `127.0.0.1:9876`, validates origins, requires a per-user `X-YTDLP-Token`, and builds process arguments directly without invoking a shell.
-- **Chrome & Edge Extension** — Manifest V3 extension (`yt-dlp-chrome-extension.zip`) communicating via Native Messaging to start background downloads right from the active tab.
-- **Isolated App Window** — Opens in a dedicated Microsoft Edge or Google Chrome `--app` window with a temporary session profile while persisting settings in `%LOCALAPPDATA%\yt-dlp-studio\`.
+- **Complete Native Rust Rewrite (`egui` / `eframe`):** Replaced the Python backend (`ytdlp_bridge.py`, `studio_launcher.pyw`, `native_host.py`), HTML/JS desktop UI, and all 5 `.NET` helper executables with two fast native binaries (`yt-dlp-studio.exe` and `yt-dlp-studio-native-host.exe`) with embedded Windows icon resources and crisp custom vector-painted icons.
+- **6-Tab Workspace:**
+  - **Downloader:** Rebalanced 2-column layout with URL recognition, presets (`MP4 compatible`, `4K video`, `MP3 + cover`, `1080p + subtitles`), native Windows folder picker (`rfd`), recent folders, filename templates, collapsible finishing touches, live PowerShell/CMD preview, `.bat` export, and flag breakdown.
+  - **Queue:** Per-link queuing (multiple URLs are queued one-by-one without auto-starting), inline **Edit Settings** per queued item, **Apply Downloader Settings to All**, reordering (`Up`/`Down`), **Start Queue** / **Pause Queue**, and **Start Now**.
+  - **Active Downloads:** Dedicated live monitor for running downloads with smooth 60 FPS progress bars, 4-stage visual progress tracker, speed/size/ETA/stream metrics, expandable per-job logs, and **Stop All**.
+  - **Finished:** Dedicated history tab with `All / Completed / Failed / Stopped` filters, **Open File**, **Open Folder**, **Resume Stopped**, **Redownload Failed**, **Delete File / Delete All Files** (removes final files plus `.part`, `.part-Frag*`, `.ytdl`, `.temp.*`, `.webp`, `.jpg`, `.vtt`, `.srt` including Unicode/Arabic filenames), and **Clear List**.
+  - **App Settings:** 5 live themes (**Emerald Dark**, **Midnight Blue**, **Obsidian Violet**, **Amber Studio**, **Clean Light**), customizable **Font Size**, **UI Scale (Zoom)**, **Layout Spacing** (`Compact` / `Comfortable` / `Spacious`), and separate custom concurrency controls for **Max Concurrent Downloads (1–32)** and **Max Concurrent Processing / FFmpeg (1–16)**.
+  - **Setup & Extension:** Live tool diagnostics (`yt-dlp`, `FFmpeg`, `ffprobe`, `Deno`), connection key viewer/copy, and one-click **Add to Chrome** / **Add to Edge** / **Open Extension Folder** / **Connect Native Host** / **Disconnect** / **Export `.zip`** actions.
+- **4 View Modes:** Switch between **Cards**, **Grid**, **List**, and **Compact** views across **Queue**, **Active Downloads**, and **Finished**.
+- **Persistent Live Bottom Process Bar:** Shows the currently active download’s progress, speed, size, ETA, and quick **Stop** / **Active** controls across every tab, and resets cleanly to idle once downloads finish.
+- **Smart Resume Conflict Dialog:** Resuming or redownloading an item while a download slot is busy prompts to either **Move to Queue** or **Download Now (Move Active to Queue)**.
 
 ## Architecture
 
 ```text
-Desktop User                                 Chrome / Edge Extension (v3.2.1)
-  │                                            │ (Native Messaging)
+Desktop User                                 Chrome / Edge Extension (Manifest V3)
+  │                                            │ (Native Messaging stdio)
   ▼                                            ▼
-Launch yt-dlp Studio.exe                     Studio Native Host.exe ──► native_host.py
-  │                                            │   (checks native-settings.json,
-  ▼                                            │    heartbeats /native/pulse)
-studio_launcher.pyw  ◄─────────────────────────┘
-  │  • Single-instance lock & isolated Edge/Chrome --app window
-  │  • Loads yt_dlp_ui_command_generator_fixed.html
-  │  • Local HTTP API on 127.0.0.1:9876 (extends ytdlp_bridge.py)
+yt-dlp-studio.exe                            yt-dlp-studio-native-host.exe
+  │  • Native Rust egui desktop GUI            │   (validates extension_id,
+  │  • Single-instance lock (app.lock)         │    spawns --background on demand,
+  │  • Queue & split DL/FFmpeg scheduler       │    heartbeats /native/pulse)
+  │  • Native folder/save dialogs (rfd)        │
+  │  • Embedded HTTP API (127.0.0.1:9876)  ◄───┘
+  │  • Option validation & argv builder
+  │  • Lossless UTF-8 yt-dlp / FFmpeg runner
   ▼
-ytdlp_bridge.py
-  │  • Validates options & builds argv (no shell)
-  │  • Streams yt-dlp / FFmpeg progress & logs
-  ▼
-yt-dlp + FFmpeg/ffprobe + Deno + tools/Choose Folder.exe
+tools/yt-dlp.exe + tools/ffmpeg.exe + tools/ffprobe.exe + tools/deno.exe
 ```
 
 ## Project Structure
 
 | File / Folder | Purpose |
 | --- | --- |
-| `studio_launcher.pyw` | On-demand desktop host: single-instance lock, browser window lifecycle, preferences API, and auto-shutdown. |
-| `ytdlp_bridge.py` | Local authenticated HTTP server (`127.0.0.1:9876`) that validates options, executes `yt-dlp`, streams progress/logs, and handles folder picking. |
-| `native_host.py` | Chrome/Edge stdio Native Messaging host that launches the background service on demand and relays the connection token. |
-| `yt_dlp_ui_command_generator_fixed.html` | Self-contained web UI (HTML/CSS/JS) for command generation, live download monitoring, and extension/helper setup. |
+| `Cargo.toml` / `build.rs` | Rust crate configuration and Windows icon resource embedding (`studio.ico`). |
+| `src/main.rs` | Main entry point (`yt-dlp-studio.exe`) handling GUI launch, `--background`, `--connect-extension`, and `--disconnect-extension`. |
+| `src/bin/native_host.rs` | Console stdio entry point (`yt-dlp-studio-native-host.exe`) invoked by Chrome/Edge Native Messaging. |
+| `src/gui.rs` | Native `egui`/`eframe` desktop interface (all 6 tabs, 4 view modes, bottom process bar, modals, and toast banners). |
+| `src/theme.rs` | 5 built-in themes + live font size, UI zoom, and layout density engine. |
+| `src/icons.rs` | Custom vector-painted `egui::Painter` icons (DPI-independent, zero missing Unicode glyphs). |
+| `src/model.rs` | Settings schema, presets, URL recognition, strict validation, argv builder, PowerShell/CMD quoting, and `.bat` script generator. |
+| `src/runner.rs` | Multi-job & queue scheduler, split download/FFmpeg concurrency, lossless UTF-8 file tracking (`--print-to-file` + dir snapshot), progress parser, and disk file cleanup. |
+| `src/server.rs` | Local authenticated HTTP API (`127.0.0.1:9876`) compatible with the browser extension. |
+| `src/config.rs` | Atomic `%LOCALAPPDATA%\yt-dlp-studio\connection.json` storage for tokens, preferences, and app settings. |
+| `src/tools.rs` | Automatic discovery of `yt-dlp`, `ffmpeg`, `ffprobe`, and `deno` in `tools\` or on `PATH`. |
+| `src/extension_reg.rs` | Chrome & Edge Native Messaging registry registration (`com.ytdlp.studio`) and one-click extension bundle extraction/browser launch. |
+| `src/native_host.rs` | Chrome/Edge 4-byte length-prefixed JSON stdio Native Messaging host. |
+| `src/lock.rs` | Per-user single-instance file lock and `/open` handoff to an existing running instance. |
+| `tests/integration.rs` | Unit, HTTP API, queue, settings, and temp/Unicode file cleanup tests. |
 | `yt-dlp-chrome-extension.zip` | Packaged Manifest V3 browser extension (`manifest.json`, `popup.html`, `styles.css`, `app.js`, `icons/`). |
 | `native-settings.json` | Allowed Chrome/Edge extension ID for Native Messaging. |
-| `Launch yt-dlp Studio.exe` | Windows launcher for the desktop app. |
-| `Connect Extension.exe` / `Disconnect Extension.exe` | Registers or removes the browser Native Messaging host entry (keeps saved settings). |
-| `Studio Native Host.exe` | Native Messaging wrapper invoked by Chrome/Edge. |
-| `tools/Choose Folder.exe` | Native Windows folder selection dialog helper. |
-| `tools/download-tools.cmd` | Automatic developer setup script that downloads FFmpeg, ffprobe, Deno, and installs/updates `yt-dlp`. |
-| `start-ytdlp-bridge.bat` | Manual console fallback launcher for `ytdlp_bridge.py`. |
-| `licenses/` | Third-party notices and license files for bundled portable releases. |
-| `README.txt` | Plain-text usage notes shipped inside the portable Windows ZIP. |
+| `tools/download-tools.cmd` | Downloads standalone `yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe`, and `deno.exe` into `tools\`. |
 
-## Download (Regular Windows Users — Portable Edition)
-
-Want the zero-install edition with **Python, yt-dlp, FFmpeg/ffprobe, and Deno already bundled**?
-
-1. Download `yt-dlp-studio-v3.2.1-windows-x64-portable.zip` from [**GitHub Releases**](https://github.com/ShadowGrey000/yt-dlp-studio/releases).
-2. Extract the **entire ZIP** into a folder (keep all files together).
-3. Double-click **`Launch yt-dlp Studio.exe`** to open the app. *(Microsoft Edge or Google Chrome is required to display the app window.)*
-4. *(Optional — Browser Extension)* Run **`Connect Extension.exe`** once, then extract `yt-dlp-chrome-extension.zip` and load it in Chrome/Edge (`chrome://extensions` → **Developer mode** → **Load unpacked**).
-
-## Running from Source (Developers)
+## Building & Running from Source
 
 ### Prerequisites
 
-- **Windows** (or Python 3.10+ for running `ytdlp_bridge.py` directly)
-- **Python 3.10+**
-- **Microsoft Edge** or **Google Chrome**
+- **Rust toolchain** (MSVC target on Windows: `x86_64-pc-windows-msvc`)
 
-### Automatic Tool Setup (Recommended)
+### 1. Download External Media Tools (Optional)
 
-Run the included downloader script to automatically fetch **FFmpeg**, **ffprobe**, and **Deno** into `tools\` and install/update **`yt-dlp`** via `pip`:
+Run the included script to automatically fetch standalone **`yt-dlp.exe`**, **`ffmpeg.exe`**, **`ffprobe.exe`**, and **`deno.exe`** into `tools\`:
 
 ```cmd
 tools\download-tools.cmd
 ```
 
-*(Pass `--force` to re-download FFmpeg/Deno if they already exist.)*
+*(Pass `--force` to re-download tools if they already exist.)*
 
-### Start the Desktop App
-
-```powershell
-# Using the Windows launcher:
-.\Launch yt-dlp Studio.exe
-
-# Or directly with Python:
-pythonw studio_launcher.pyw
-```
-
-Or run the standalone console helper directly:
+### 2. Build Release Binaries
 
 ```powershell
-.\start-ytdlp-bridge.bat
+cargo build --release
 ```
 
-### Browser Extension Setup
+This builds:
+- `target\release\yt-dlp-studio.exe` — Main native desktop app (`--background`, `--connect-extension`, `--disconnect-extension`)
+- `target\release\yt-dlp-studio-native-host.exe` — Native Messaging host for Chrome/Edge
 
-1. Extract `yt-dlp-chrome-extension.zip` and load it as an unpacked extension in Chrome or Edge (`chrome://extensions` → **Developer mode** → **Load unpacked**).
-2. Run `Connect Extension.exe` once to register the Native Messaging host.
-3. To unregister later, run `Disconnect Extension.exe` (your saved settings are preserved).
+Copy both executables next to `native-settings.json` and `tools\` (or run directly with `cargo run --release`).
+
+### 3. Run Tests
+
+```powershell
+cargo test
+```
+
+### 4. Browser Extension Setup (Optional)
+
+1. Open **yt-dlp Studio** → **Setup & Extension** → click **Add to Chrome** or **Add to Edge**.
+   - This automatically extracts `yt-dlp-chrome-extension.zip`, connects the Native Messaging host, copies the folder path to your clipboard, and opens your browser’s Extensions page.
+2. Turn on **Developer mode**, click **Load unpacked**, press **`Ctrl+V`**, and select the folder.
 
 ## Runtime Data & Security
 
-- User settings and the local authentication token are stored in `%LOCALAPPDATA%\yt-dlp-studio\connection.json` (overrideable via `YTDLP_STUDIO_DATA` and `YTDLP_STUDIO_PORT`).
+- User settings, appearance preferences, and the local authentication token are stored in `%LOCALAPPDATA%\yt-dlp-studio\connection.json` (overrideable via `YTDLP_STUDIO_DATA` and `YTDLP_STUDIO_PORT`).
 - **Never commit or share `connection.json` or your connection key.**
-- The browser extension stores its own settings separately from the desktop app.
+- The previous Python v3.2.1 edition is preserved on git branch/tag `backup-python-v3.2.1`.
 
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
 
-Third-party tools bundled in portable releases (Python, yt-dlp, FFmpeg, Deno) remain under their respective licenses—see `licenses/THIRD-PARTY-NOTICES.txt`.
+Third-party tools bundled in releases (`yt-dlp`, `FFmpeg`, `Deno`) remain under their respective licenses—see `licenses/THIRD-PARTY-NOTICES.txt`.
