@@ -1,0 +1,27 @@
+Bundled third-party components (unmodified binaries/modules)
+
+Python 3.14.0 Windows x64 embeddable distribution
+https://www.python.org/ftp/python/3.14.0/python-3.14.0-embed-amd64.zip
+License: runtime/LICENSE.txt (Python Software Foundation and bundled notices)
+Source: https://www.python.org/ftp/python/3.14.0/Python-3.14.0.tar.xz
+
+yt-dlp and dependencies: versions and original licenses are preserved in
+runtime/Lib/site-packages/*.dist-info/ (METADATA and licenses directories).
+Source: https://github.com/yt-dlp/yt-dlp/tree/2026.10.21
+EJS source: https://github.com/yt-dlp/ejs
+
+Deno 2.9.8, MIT license: Deno-LICENSE.md
+Source and third-party notices: https://github.com/denoland/deno/tree/v2.9.8
+https://github.com/denoland/deno/blob/v2.9.8/third_party/README.md
+
+FFmpeg shared Windows x64 build N-124032-gfcffc0e1c5-20260418
+GPLv3+; copied unmodified from the installed BtbN build with its shared DLLs.
+License: FFmpeg-GPL.txt
+FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/fcffc0e1c5
+Build scripts, dependency source recipes and patches:
+https://github.com/BtbN/FFmpeg-Builds
+Upstream Windows build releases:
+https://github.com/BtbN/FFmpeg-Builds/releases
+Keep these licenses and source references when sharing this package.
+
+App launchers communicate with these tools as separate processes.
