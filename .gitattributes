@@ -1,7 +1,8 @@
 * text=auto
 
-# Keep Windows batch files CRLF
+# Keep Windows batch/cmd files CRLF
 *.bat text eol=crlf
+*.cmd text eol=crlf
 
 # Explicitly treat bundled assets/wrappers as binary
 *.exe binary

@@ -45,25 +45,45 @@ yt-dlp + FFmpeg/ffprobe + Deno + tools/Choose Folder.exe
 | `Connect Extension.exe` / `Disconnect Extension.exe` | Registers or removes the browser Native Messaging host entry (keeps saved settings). |
 | `Studio Native Host.exe` | Native Messaging wrapper invoked by Chrome/Edge. |
 | `tools/Choose Folder.exe` | Native Windows folder selection dialog helper. |
+| `tools/download-tools.cmd` | Automatic developer setup script that downloads FFmpeg, ffprobe, Deno, and installs/updates `yt-dlp`. |
 | `start-ytdlp-bridge.bat` | Manual console fallback launcher for `ytdlp_bridge.py`. |
 | `licenses/` | Third-party notices and license files for bundled portable releases. |
 | `README.txt` | Plain-text usage notes shipped inside the portable Windows ZIP. |
 
-## Running from Source
+## Download (Regular Windows Users — Portable Edition)
+
+Want the zero-install edition with **Python, yt-dlp, FFmpeg/ffprobe, and Deno already bundled**?
+
+1. Download `yt-dlp-studio-v3.2.1-windows-x64-portable.zip` from [**GitHub Releases**](https://github.com/ShadowGrey000/yt-dlp-studio/releases).
+2. Extract the **entire ZIP** into a folder (keep all files together).
+3. Double-click **`Launch yt-dlp Studio.exe`** to open the app. *(Microsoft Edge or Google Chrome is required to display the app window.)*
+4. *(Optional — Browser Extension)* Run **`Connect Extension.exe`** once, then extract `yt-dlp-chrome-extension.zip` and load it in Chrome/Edge (`chrome://extensions` → **Developer mode** → **Load unpacked**).
+
+## Running from Source (Developers)
 
 ### Prerequisites
 
 - **Windows** (or Python 3.10+ for running `ytdlp_bridge.py` directly)
-- **Python 3.10+** with `yt-dlp` installed:
-  ```powershell
-  pip install -U yt-dlp
-  ```
-- **Microsoft Edge** or **Google Chrome** (to render the desktop app window or load the extension)
-- **FFmpeg** (recommended for merging streams, audio extraction, remuxing, and clipping) and **Deno** (for YouTube JS challenges) on `PATH`—or placed in a local `tools/` folder.
+- **Python 3.10+**
+- **Microsoft Edge** or **Google Chrome**
+
+### Automatic Tool Setup (Recommended)
+
+Run the included downloader script to automatically fetch **FFmpeg**, **ffprobe**, and **Deno** into `tools\` and install/update **`yt-dlp`** via `pip`:
+
+```cmd
+tools\download-tools.cmd
+```
+
+*(Pass `--force` to re-download FFmpeg/Deno if they already exist.)*
 
 ### Start the Desktop App
 
 ```powershell
+# Using the Windows launcher:
+.\Launch yt-dlp Studio.exe
+
+# Or directly with Python:
 pythonw studio_launcher.pyw
 ```
 
@@ -78,10 +98,6 @@ Or run the standalone console helper directly:
 1. Extract `yt-dlp-chrome-extension.zip` and load it as an unpacked extension in Chrome or Edge (`chrome://extensions` → **Developer mode** → **Load unpacked**).
 2. Run `Connect Extension.exe` once to register the Native Messaging host.
 3. To unregister later, run `Disconnect Extension.exe` (your saved settings are preserved).
-
-## Portable Windows Build (GitHub Releases)
-
-Heavy third-party binaries (`runtime/` embedded Python and `tools/` FFmpeg/ffprobe/Deno) are excluded from Git via `.gitignore` to keep the repository lightweight. For portable, zero-install Windows packages, bundle `runtime/` and `tools/` alongside this repository's files and distribute the ZIP under **GitHub Releases**.
 
 ## Runtime Data & Security
 
