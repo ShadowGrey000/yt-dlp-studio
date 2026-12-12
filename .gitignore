@@ -2,6 +2,8 @@
 runtime/
 tools/*
 !tools/Choose Folder.exe
+!tools/download-tools.cmd
+dist/
 
 # Python caches & virtual environments
 __pycache__/
