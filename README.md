@@ -2,6 +2,23 @@
 
 A local, authenticated desktop UI and Chrome/Edge browser extension for [`yt-dlp`](https://github.com/yt-dlp/yt-dlp). Generate commands or run downloads directly in the background with live progress, FFmpeg post-processing, clipping, subtitles, SponsorBlock, and browser cookie support—without leaving permanent background services or startup entries running.
 
+![yt-dlp Studio — Main Downloader View](Pics/main.png)
+
+## Screenshots
+
+| Advanced Options (Location, Subtitles, Clips & Cookies) | Setup & Extension View |
+| :---: | :---: |
+| ![Advanced options](Pics/2.png) | ![Setup and extension](Pics/3.png) |
+
+<details>
+<summary>Chrome / Edge Browser Extension Popup</summary>
+
+<br>
+
+![Browser extension popup](Pics/ext.png)
+
+</details>
+
 ## Features
 
 - **Visual Command Builder & Downloader** — Configure video/audio format, resolution, container, compatibility (`h264`/`aac`), playlists, clip ranges (`--download-sections`), subtitles, metadata/thumbnails/chapters, SponsorBlock, and browser cookies.
