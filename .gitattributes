@@ -9,3 +9,7 @@
 *.ico binary
 *.zip binary
 *.png binary
+
+# GitHub Linguist language detection
+*.rs linguist-detectable=true
+tools/*.cmd linguist-vendored
