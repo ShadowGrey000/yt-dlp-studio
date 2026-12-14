@@ -224,9 +224,44 @@ pub fn read_token(data_dir: &Path) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+pub fn load_sync_settings(data_dir: &Path) -> bool {
+    let path = connection_file(data_dir);
+    let raw = load_raw_config(&path);
+    raw.get("syncSettings")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+pub fn save_sync_settings(data_dir: &Path, synced: bool) -> Result<(), String> {
+    let path = connection_file(data_dir);
+    let mut updates = Map::new();
+    updates.insert("syncSettings".to_string(), Value::Bool(synced));
+    save_raw_config_merge(&path, updates)
+}
+
+fn use_extension_slot(data_dir: &Path, scope: &str) -> bool {
+    scope.eq_ignore_ascii_case("extension") && !load_sync_settings(data_dir)
+}
+
 pub fn load_preferences(data_dir: &Path) -> SavedPreferences {
     let path = connection_file(data_dir);
     let raw = load_raw_config(&path);
+    raw.get("preferences")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<SavedPreferences>(v).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_preferences_for_scope(data_dir: &Path, scope: &str) -> SavedPreferences {
+    let path = connection_file(data_dir);
+    let raw = load_raw_config(&path);
+    if use_extension_slot(data_dir, scope) {
+        if let Some(ext_val) = raw.get("extensionPreferences") {
+            if let Ok(parsed) = serde_json::from_value::<SavedPreferences>(ext_val.clone()) {
+                return parsed;
+            }
+        }
+    }
     raw.get("preferences")
         .cloned()
         .and_then(|v| serde_json::from_value::<SavedPreferences>(v).ok())
@@ -242,9 +277,47 @@ pub fn save_preferences(data_dir: &Path, prefs: &SavedPreferences) -> Result<(),
     save_raw_config_merge(&path, updates)
 }
 
+pub fn save_preferences_for_scope(
+    data_dir: &Path,
+    scope: &str,
+    prefs: &SavedPreferences,
+) -> Result<(), String> {
+    let path = connection_file(data_dir);
+    let value =
+        serde_json::to_value(prefs).map_err(|e| format!("Invalid preferences payload: {e}"))?;
+    let key = if use_extension_slot(data_dir, scope) {
+        "extensionPreferences"
+    } else {
+        "preferences"
+    };
+    let mut updates = Map::new();
+    updates.insert(key.to_string(), value);
+    save_raw_config_merge(&path, updates)
+}
+
 pub fn load_app_settings(data_dir: &Path) -> AppSettings {
     let path = connection_file(data_dir);
     let raw = load_raw_config(&path);
+    let mut settings = raw
+        .get("appSettings")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<AppSettings>(v).ok())
+        .unwrap_or_default();
+    settings.sanitize();
+    settings
+}
+
+pub fn load_app_settings_for_scope(data_dir: &Path, scope: &str) -> AppSettings {
+    let path = connection_file(data_dir);
+    let raw = load_raw_config(&path);
+    if use_extension_slot(data_dir, scope) {
+        if let Some(ext_val) = raw.get("extensionAppSettings") {
+            if let Ok(mut parsed) = serde_json::from_value::<AppSettings>(ext_val.clone()) {
+                parsed.sanitize();
+                return parsed;
+            }
+        }
+    }
     let mut settings = raw
         .get("appSettings")
         .cloned()
@@ -260,6 +333,66 @@ pub fn save_app_settings(data_dir: &Path, settings: &AppSettings) -> Result<(), 
         .map_err(|e| format!("Invalid app settings payload: {e}"))?;
     let mut updates = Map::new();
     updates.insert("appSettings".to_string(), value);
+    save_raw_config_merge(&path, updates)
+}
+
+pub fn save_app_settings_for_scope(
+    data_dir: &Path,
+    scope: &str,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    let path = connection_file(data_dir);
+    let value = serde_json::to_value(settings)
+        .map_err(|e| format!("Invalid app settings payload: {e}"))?;
+    let key = if use_extension_slot(data_dir, scope) {
+        "extensionAppSettings"
+    } else {
+        "appSettings"
+    };
+    let mut updates = Map::new();
+    updates.insert(key.to_string(), value);
+    save_raw_config_merge(&path, updates)
+}
+
+/// Switches between synced settings and separate desktop/extension settings cleanly without losing data.
+pub fn set_sync_settings_mode(
+    data_dir: &Path,
+    synced: bool,
+    source_scope: &str,
+) -> Result<(), String> {
+    let path = connection_file(data_dir);
+    let raw = load_raw_config(&path);
+    let mut updates = Map::new();
+    updates.insert("syncSettings".to_string(), Value::Bool(synced));
+
+    if synced {
+        // When merging back to synced, let the caller's side become the shared canonical settings.
+        if source_scope.eq_ignore_ascii_case("extension") {
+            if let Some(v) = raw.get("extensionAppSettings").cloned() {
+                updates.insert("appSettings".to_string(), v);
+            }
+            if let Some(v) = raw.get("extensionPreferences").cloned() {
+                updates.insert("preferences".to_string(), v);
+            }
+        }
+    } else {
+        // When splitting into separate settings, seed extension slots from current shared settings if absent.
+        if !raw.contains_key("extensionAppSettings") {
+            let shared_app = raw
+                .get("appSettings")
+                .cloned()
+                .unwrap_or_else(|| serde_json::to_value(AppSettings::default()).unwrap_or(Value::Null));
+            updates.insert("extensionAppSettings".to_string(), shared_app);
+        }
+        if !raw.contains_key("extensionPreferences") {
+            let shared_prefs = raw
+                .get("preferences")
+                .cloned()
+                .unwrap_or_else(|| serde_json::to_value(SavedPreferences::default()).unwrap_or(Value::Null));
+            updates.insert("extensionPreferences".to_string(), shared_prefs);
+        }
+    }
+
     save_raw_config_merge(&path, updates)
 }
 

@@ -20,7 +20,10 @@ venv/
 # Local runtime state & secrets (never commit tokens or user settings)
 .ytdlp-studio.json
 connection.json
+native-host.json
+session-state.json
 app.lock
+gui.lock
 launch-error.txt
 sessions/
 Studio.html

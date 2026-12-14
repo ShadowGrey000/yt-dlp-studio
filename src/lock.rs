@@ -12,9 +12,13 @@ pub struct SingleInstanceLock {
 
 impl SingleInstanceLock {
     pub fn try_acquire(data_dir: &Path) -> Result<Option<Self>, String> {
+        Self::try_acquire_named(data_dir, "app.lock")
+    }
+
+    pub fn try_acquire_named(data_dir: &Path, lock_name: &str) -> Result<Option<Self>, String> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| format!("Could not create data directory: {e}"))?;
-        let lock_path = data_dir.join("app.lock");
+        let lock_path = data_dir.join(lock_name);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -27,6 +31,36 @@ impl SingleInstanceLock {
             Err(_) => Ok(None),
         }
     }
+}
+
+/// Bring an already-open `yt-dlp Studio` desktop window to the foreground.
+#[cfg(windows)]
+pub fn focus_existing_gui_window() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let title: Vec<u16> = OsStr::new("yt-dlp Studio")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn focus_existing_gui_window() -> bool {
+    false
 }
 
 /// Ask an already-running yt-dlp Studio host on `127.0.0.1:<port>` to open/focus its GUI window.

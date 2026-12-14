@@ -2,19 +2,19 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use crate::config::{self, SavedPreferences, UiPreferences, APP_ID};
+use crate::config::{self, AppSettings, SavedPreferences, UiPreferences, APP_ID};
 use crate::model::normalize_directory;
-use crate::runner::JobManager;
+use crate::runner::{JobManager, JobStatus};
 use crate::tools::detect_tools;
 
-const MAX_BODY: usize = 131_072;
+const MAX_BODY: usize = 2_097_152;
 
 pub struct AppState {
     pub root: PathBuf,
@@ -25,6 +25,9 @@ pub struct AppState {
     pub exiting: AtomicBool,
     pub window_open: AtomicBool,
     pub open_gui_requested: AtomicBool,
+    pub app_settings_rev: AtomicU64,
+    pub prefs_rev: AtomicU64,
+    pub sync_mode_rev: AtomicU64,
     pub jobs: Arc<JobManager>,
     pub started_at: Instant,
     native_clients: Mutex<HashMap<String, Instant>>,
@@ -36,7 +39,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(root: PathBuf, data_dir: PathBuf, port: u16, token: String, background: bool) -> Self {
         Self {
-            jobs: Arc::new(JobManager::new(root.clone())),
+            jobs: Arc::new(JobManager::new_with_data_dir(root.clone(), Some(data_dir.clone()))),
             root,
             data_dir,
             port,
@@ -45,6 +48,9 @@ impl AppState {
             exiting: AtomicBool::new(false),
             window_open: AtomicBool::new(!background),
             open_gui_requested: AtomicBool::new(false),
+            app_settings_rev: AtomicU64::new(0),
+            prefs_rev: AtomicU64::new(0),
+            sync_mode_rev: AtomicU64::new(0),
             started_at: Instant::now(),
             native_clients: Mutex::new(HashMap::new()),
             pref_sequences: Mutex::new(HashMap::new()),
@@ -75,6 +81,13 @@ impl AppState {
         map.len()
     }
 
+    pub fn active_extension_clients(&self) -> usize {
+        let now = Instant::now();
+        let mut map = self.native_clients.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, last| now.duration_since(*last) < Duration::from_secs(20));
+        map.keys().filter(|k| !k.starts_with("gui-")).count()
+    }
+
     pub fn ready_to_close(&self) -> bool {
         if self.active_native_clients() > 0 {
             *self.closed_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -90,7 +103,7 @@ impl AppState {
         {
             return false;
         }
-        if self.jobs.has_active_job() {
+        if self.jobs.has_active_job() || self.jobs.is_queue_running() {
             *self.closed_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return false;
         }
@@ -258,7 +271,8 @@ fn read_json_body(req: &mut Request) -> Result<Map<String, Value>, (u16, String)
     if buf.is_empty() || buf.len() > MAX_BODY {
         return Err((413, "Request body is empty or too large.".to_string()));
     }
-    let val: Value = serde_json::from_slice(&buf).map_err(|e| (400, format!("Invalid JSON: {e}")))?;
+    let val: Value =
+        serde_json::from_slice(&buf).map_err(|e| (400, format!("Invalid JSON: {e}")))?;
     match val {
         Value::Object(map) => Ok(map),
         _ => Err((400, "Expected a JSON object.".to_string())),
@@ -297,7 +311,7 @@ fn handle_request(mut req: Request, state: &AppState) {
         reply_json(
             req,
             if permitted { 200 } else { 403 },
-            json!({"app": APP_ID, "api": 1}),
+            json!({"app": APP_ID, "api": 1, "version": env!("CARGO_PKG_VERSION")}),
             permitted,
         );
         return;
@@ -316,14 +330,144 @@ fn handle_request(mut req: Request, state: &AppState) {
                 200,
                 json!({
                     "managed": true,
+                    "version": env!("CARGO_PKG_VERSION"),
                     "background": state.background_mode.load(Ordering::SeqCst),
                     "ytdlp": tools.has_ytdlp(),
                     "ffmpeg": tools.has_ffmpeg(),
+                    "ffprobe": tools.ffprobe.is_some(),
                     "deno": tools.has_deno(),
+                    "ytdlp_path": tools.ytdlp.as_ref().map(|t| t.display_label.as_str()),
+                    "ffmpeg_path": tools.ffmpeg.as_ref().and_then(|p| p.to_str()),
+                    "ffprobe_path": tools.ffprobe.as_ref().and_then(|p| p.to_str()),
+                    "deno_path": tools.deno.as_ref().and_then(|p| p.to_str()),
                 }),
                 permitted,
             );
         }
+        (Method::Get, "/state") => {
+            let jobs = state.jobs.list_jobs();
+            let queue = state.jobs.list_queue();
+            let primary = state.jobs.primary_process();
+            let sync_settings = config::load_sync_settings(&state.data_dir);
+            reply_json(
+                req,
+                200,
+                json!({
+                    "jobs": jobs,
+                    "queue": queue,
+                    "primary": primary,
+                    "active_count": state.jobs.active_count(),
+                    "downloading_count": state.jobs.downloading_count(),
+                    "processing_count": state.jobs.processing_count(),
+                    "finished_count": state.jobs.finished_count(),
+                    "queue_count": state.jobs.queue_count(),
+                    "queue_running": state.jobs.is_queue_running(),
+                    "max_concurrent": state.jobs.max_concurrent(),
+                    "max_concurrent_processing": state.jobs.max_concurrent_processing(),
+                    "sync_settings": sync_settings,
+                    "extension_clients": state.active_extension_clients(),
+                    "app_settings_rev": state.app_settings_rev.load(Ordering::SeqCst),
+                    "prefs_rev": state.prefs_rev.load(Ordering::SeqCst),
+                    "sync_mode_rev": state.sync_mode_rev.load(Ordering::SeqCst),
+                }),
+                permitted,
+            );
+        }
+        (Method::Get, "/sync-mode") => {
+            let synced = config::load_sync_settings(&state.data_dir);
+            reply_json(
+                req,
+                200,
+                json!({
+                    "syncSettings": synced,
+                    "app_settings_rev": state.app_settings_rev.load(Ordering::SeqCst),
+                    "prefs_rev": state.prefs_rev.load(Ordering::SeqCst),
+                    "sync_mode_rev": state.sync_mode_rev.load(Ordering::SeqCst),
+                }),
+                permitted,
+            );
+        }
+        (Method::Post, "/sync-mode") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let synced = data
+                    .get("syncSettings")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let source = data
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("desktop");
+                match config::set_sync_settings_mode(&state.data_dir, synced, source) {
+                    Ok(()) => {
+                        state.sync_mode_rev.fetch_add(1, Ordering::SeqCst);
+                        state.app_settings_rev.fetch_add(1, Ordering::SeqCst);
+                        state.prefs_rev.fetch_add(1, Ordering::SeqCst);
+                        let cfg = config::load_app_settings_for_scope(&state.data_dir, source);
+                        state.jobs.set_max_concurrent(cfg.max_concurrent);
+                        state
+                            .jobs
+                            .set_max_concurrent_processing(cfg.max_concurrent_processing);
+                        reply_json(req, 200, json!({"ok": true, "syncSettings": synced}), permitted);
+                    }
+                    Err(e) => reply_json(req, 500, json!({"error": e}), permitted),
+                }
+            }
+        },
+        (Method::Get, "/app-settings") => {
+            let scope = query.get("scope").map(|s| s.as_str()).unwrap_or("desktop");
+            let settings = config::load_app_settings_for_scope(&state.data_dir, scope);
+            let mut val = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "syncSettings".to_string(),
+                    Value::Bool(config::load_sync_settings(&state.data_dir)),
+                );
+            }
+            reply_json(req, 200, val, permitted);
+        }
+        (Method::Post, "/app-settings") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let scope = query.get("scope").map(|s| s.as_str()).unwrap_or("desktop");
+                let mut current = config::load_app_settings_for_scope(&state.data_dir, scope);
+                let mut merged = serde_json::to_value(&current)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                for (k, v) in data {
+                    if k != "syncSettings" {
+                        merged.insert(k, v);
+                    }
+                }
+                if let Ok(parsed) = serde_json::from_value::<AppSettings>(Value::Object(merged)) {
+                    current = parsed;
+                }
+                current.sanitize();
+                state.jobs.set_max_concurrent(current.max_concurrent);
+                state
+                    .jobs
+                    .set_max_concurrent_processing(current.max_concurrent_processing);
+                match config::save_app_settings_for_scope(&state.data_dir, scope, &current) {
+                    Ok(()) => {
+                        if config::load_sync_settings(&state.data_dir)
+                            || !scope.eq_ignore_ascii_case("extension")
+                        {
+                            state.app_settings_rev.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let mut val = serde_json::to_value(&current).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "syncSettings".to_string(),
+                                Value::Bool(config::load_sync_settings(&state.data_dir)),
+                            );
+                        }
+                        reply_json(req, 200, val, permitted);
+                    }
+                    Err(e) => reply_json(req, 500, json!({"error": e}), permitted),
+                }
+            }
+        },
         (Method::Get, "/status") => {
             let cursor = match query.get("cursor") {
                 None => 0usize,
@@ -352,7 +496,8 @@ fn handle_request(mut req: Request, state: &AppState) {
             }
         }
         (Method::Get, "/preferences") => {
-            let mut prefs = config::load_preferences(&state.data_dir);
+            let scope = query.get("scope").map(|s| s.as_str()).unwrap_or("desktop");
+            let mut prefs = config::load_preferences_for_scope(&state.data_dir, scope);
             if let Some(ref jid) = prefs.job {
                 if !state.jobs.has_job(jid) {
                     prefs.job = None;
@@ -364,6 +509,7 @@ fn handle_request(mut req: Request, state: &AppState) {
         (Method::Post, "/preferences") => match read_json_body(&mut req) {
             Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
             Ok(data) => {
+                let scope = query.get("scope").map(|s| s.as_str()).unwrap_or("desktop");
                 let settings = match data.get("settings") {
                     None => Map::new(),
                     Some(Value::Object(m)) => {
@@ -471,8 +617,15 @@ fn handle_request(mut req: Request, state: &AppState) {
                     ui: UiPreferences { advanced_open },
                     job,
                 };
-                match config::save_preferences(&state.data_dir, &prefs) {
-                    Ok(()) => reply_json(req, 200, json!({"ok": true}), permitted),
+                match config::save_preferences_for_scope(&state.data_dir, scope, &prefs) {
+                    Ok(()) => {
+                        if config::load_sync_settings(&state.data_dir)
+                            || !scope.eq_ignore_ascii_case("extension")
+                        {
+                            state.prefs_rev.fetch_add(1, Ordering::SeqCst);
+                        }
+                        reply_json(req, 200, json!({"ok": true}), permitted);
+                    }
                     Err(e) => reply_json(req, 500, json!({"error": e}), permitted),
                 }
             }
@@ -484,6 +637,115 @@ fn handle_request(mut req: Request, state: &AppState) {
                 Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
             },
         },
+        (Method::Post, "/playlist/fetch") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => match state.jobs.fetch_playlist(&data) {
+                Ok(result) => {
+                    let val = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+                    reply_json(req, 200, val, permitted);
+                }
+                Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            },
+        },
+        (Method::Post, "/playlist/cancel") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let pid = data
+                    .get("playlist_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let (cancelled, removed_queued) = state.jobs.cancel_playlist(pid);
+                reply_json(
+                    req,
+                    200,
+                    json!({"cancelled": cancelled, "removed_queued": removed_queued}),
+                    permitted,
+                );
+            }
+        },
+        (Method::Post, "/playlist/remove-queue") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let pid = data
+                    .get("playlist_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let removed = state.jobs.remove_playlist_from_queue(pid);
+                reply_json(req, 200, json!({"removed": removed}), permitted);
+            }
+        },
+        (Method::Post, "/playlist/start-queue") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let pid = data
+                    .get("playlist_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                state.jobs.start_playlist_queue(pid);
+                reply_json(req, 200, json!({"ok": true}), permitted);
+            }
+        },
+        (Method::Post, "/playlist/dismiss") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let pid = data
+                    .get("playlist_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let removed = state.jobs.dismiss_playlist_jobs(pid);
+                reply_json(req, 200, json!({"removed": removed}), permitted);
+            }
+        },
+        (Method::Post, "/playlist/delete-files") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let pid = data
+                    .get("playlist_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let (jobs_removed, files_deleted) = state.jobs.delete_playlist_files(pid);
+                reply_json(
+                    req,
+                    200,
+                    json!({"jobs_removed": jobs_removed, "files_deleted": files_deleted}),
+                    permitted,
+                );
+            }
+        },
+        (Method::Post, "/playlist/rerun") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let pid = data
+                    .get("playlist_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let status = match data.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                    "cancelled" | "stopped" => Some(JobStatus::Cancelled),
+                    "error" | "failed" => Some(JobStatus::Error),
+                    _ => None,
+                };
+                match state.jobs.rerun_playlist(pid, status) {
+                    Ok(count) => reply_json(req, 200, json!({"count": count}), permitted),
+                    Err(msg) => reply_json(req, 400, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/start-batch") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => match state.jobs.start_batch(&data) {
+                Ok((started_ids, queued)) => reply_json(
+                    req,
+                    200,
+                    json!({
+                        "started": started_ids.len(),
+                        "queued": queued,
+                        "job_ids": started_ids,
+                    }),
+                    permitted,
+                ),
+                Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            },
+        },
         (Method::Post, "/cancel") => match read_json_body(&mut req) {
             Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
             Ok(data) => {
@@ -491,6 +753,218 @@ fn handle_request(mut req: Request, state: &AppState) {
                 match state.jobs.cancel_job(job_id) {
                     Ok(()) => reply_json(req, 200, json!({"ok": true}), permitted),
                     Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/jobs/cancel-all") => {
+            state.jobs.cancel_all();
+            reply_json(req, 200, json!({"ok": true}), permitted);
+        }
+        (Method::Post, "/jobs/retry") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+                match state.jobs.retry_job(job_id) {
+                    Ok(new_id) => reply_json(req, 200, json!({"job_id": new_id}), permitted),
+                    Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/jobs/move-to-queue") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+                match state.jobs.move_job_to_queue(job_id) {
+                    Ok(()) => reply_json(req, 200, json!({"ok": true}), permitted),
+                    Err(msg) => reply_json(req, 400, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/jobs/swap-and-start") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+                match state.jobs.swap_active_to_queue_and_start(job_id) {
+                    Ok(new_id) => reply_json(req, 200, json!({"job_id": new_id}), permitted),
+                    Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/jobs/dismiss") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+                state.jobs.dismiss_job(job_id);
+                reply_json(req, 200, json!({"ok": true}), permitted);
+            }
+        },
+        (Method::Post, "/jobs/clear-completed") => {
+            state.jobs.clear_completed_jobs();
+            reply_json(req, 200, json!({"ok": true}), permitted);
+        }
+        (Method::Post, "/jobs/clear-logs") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+                state.jobs.clear_job_logs(job_id);
+                reply_json(req, 200, json!({"ok": true}), permitted);
+            }
+        },
+        (Method::Post, "/jobs/delete-file") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+                match state.jobs.delete_job_files(job_id) {
+                    Ok(deleted) => reply_json(req, 200, json!({"deleted": deleted}), permitted),
+                    Err(msg) => reply_json(req, 400, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/jobs/delete-files") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let filter = match data.get("status").and_then(|v| v.as_str()).unwrap_or("all") {
+                    "finished" | "completed" => Some(JobStatus::Finished),
+                    "error" | "failed" => Some(JobStatus::Error),
+                    "cancelled" | "stopped" => Some(JobStatus::Cancelled),
+                    _ => None,
+                };
+                let (jobs_removed, files_deleted) = state.jobs.delete_files_by_status(filter);
+                reply_json(
+                    req,
+                    200,
+                    json!({"jobs_removed": jobs_removed, "files_deleted": files_deleted}),
+                    permitted,
+                );
+            }
+        },
+        (Method::Post, "/jobs/rerun") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let status = match data.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                    "cancelled" | "stopped" => JobStatus::Cancelled,
+                    "error" | "failed" => JobStatus::Error,
+                    _ => {
+                        reply_json(req, 400, json!({"error": "Invalid status."}), permitted);
+                        return;
+                    }
+                };
+                match state.jobs.rerun_by_status(status) {
+                    Ok(count) => reply_json(req, 200, json!({"count": count}), permitted),
+                    Err(msg) => reply_json(req, 400, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/jobs/open-file") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let job_id = data.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(snap) = state.jobs.get_snapshot(job_id, 0) {
+                    if let Some(ref fpath) = snap.output_path {
+                        if Path::new(fpath).is_file() {
+                            let _ = open::that(fpath);
+                            reply_json(req, 200, json!({"ok": true}), permitted);
+                            return;
+                        }
+                    }
+                }
+                reply_json(req, 404, json!({"error": "File not found on disk."}), permitted);
+            }
+        },
+        (Method::Post, "/jobs/open-folder") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let folder = if let Some(job_id) = data.get("job_id").and_then(|v| v.as_str()) {
+                    state
+                        .jobs
+                        .get_snapshot(job_id, 0)
+                        .map(|s| s.directory)
+                        .unwrap_or_default()
+                } else {
+                    data.get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let target = if !folder.is_empty() && Path::new(&folder).is_dir() {
+                    PathBuf::from(folder)
+                } else {
+                    state.root.clone()
+                };
+                let _ = open::that(&target);
+                reply_json(req, 200, json!({"ok": true}), permitted);
+            }
+        },
+        (Method::Post, "/queue/add") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => match state.jobs.enqueue_per_link(&data) {
+                Ok(ids) => reply_json(req, 200, json!({"ids": ids, "count": ids.len()}), permitted),
+                Err(msg) => reply_json(req, 400, json!({"error": msg}), permitted),
+            },
+        },
+        (Method::Post, "/queue/start") => {
+            state.jobs.start_queue();
+            reply_json(req, 200, json!({"ok": true}), permitted);
+        }
+        (Method::Post, "/queue/pause") => {
+            state.jobs.pause_queue();
+            reply_json(req, 200, json!({"ok": true}), permitted);
+        }
+        (Method::Post, "/queue/clear") => {
+            state.jobs.clear_queue();
+            reply_json(req, 200, json!({"ok": true}), permitted);
+        }
+        (Method::Post, "/queue/remove") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                state.jobs.remove_from_queue(id);
+                reply_json(req, 200, json!({"ok": true}), permitted);
+            }
+        },
+        (Method::Post, "/queue/move") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let delta = data.get("delta").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+                state.jobs.move_queue_item(id, delta);
+                reply_json(req, 200, json!({"ok": true}), permitted);
+            }
+        },
+        (Method::Post, "/queue/start-now") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                match state.jobs.start_queued_now(id) {
+                    Ok(job_id) => reply_json(req, 200, json!({"job_id": job_id}), permitted),
+                    Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/queue/update") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(Value::Object(payload)) = data.get("payload") else {
+                    reply_json(req, 400, json!({"error": "Missing payload."}), permitted);
+                    return;
+                };
+                match state.jobs.update_queue_item(id, payload) {
+                    Ok(()) => reply_json(req, 200, json!({"ok": true}), permitted),
+                    Err(msg) => reply_json(req, 400, json!({"error": msg}), permitted),
+                }
+            }
+        },
+        (Method::Post, "/queue/apply-all") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let Some(Value::Object(settings)) = data.get("settings") else {
+                    reply_json(req, 400, json!({"error": "Missing settings."}), permitted);
+                    return;
+                };
+                match state.jobs.apply_settings_to_all_queued(settings) {
+                    Ok(count) => reply_json(req, 200, json!({"updated": count}), permitted),
+                    Err(msg) => reply_json(req, 400, json!({"error": msg}), permitted),
                 }
             }
         },
@@ -510,7 +984,7 @@ fn handle_request(mut req: Request, state: &AppState) {
                 };
                 let _guard = state.folder_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut dialog = rfd::FileDialog::new().set_title("Choose download folder");
-                if !initial.is_empty() && std::path::Path::new(&initial).is_dir() {
+                if !initial.is_empty() && Path::new(&initial).is_dir() {
                     dialog = dialog.set_directory(&initial);
                 }
                 match dialog.pick_folder() {

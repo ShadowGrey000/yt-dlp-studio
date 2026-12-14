@@ -18,6 +18,14 @@ pub fn manifest_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("extension-host").join("native-host.json")
 }
 
+pub fn preferred_manifest_path(root: &Path, data_dir: &Path) -> PathBuf {
+    if root.is_dir() {
+        root.join("native-host.json")
+    } else {
+        manifest_file_path(data_dir)
+    }
+}
+
 pub fn native_host_exe_path(root: &Path) -> PathBuf {
     let exe_name = if cfg!(windows) {
         "yt-dlp-studio-native-host.exe"
@@ -44,7 +52,7 @@ pub fn check_status(root: &Path, data_dir: &Path) -> ExtensionRegistrationStatus
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
-    let manifest_path = manifest_file_path(data_dir);
+    let manifest_path = preferred_manifest_path(root, data_dir);
     let host_exe_path = native_host_exe_path(root);
     let extension_id = read_extension_id(root);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -100,7 +108,7 @@ pub fn connect_extension(root: &Path, data_dir: &Path) -> Result<String, String>
     }
 
     let extension_id = read_extension_id(root);
-    let manifest_path = manifest_file_path(data_dir);
+    let manifest_path = preferred_manifest_path(root, data_dir);
     if let Some(parent) = manifest_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create extension-host directory: {e}"))?;
@@ -134,6 +142,20 @@ pub fn connect_extension(root: &Path, data_dir: &Path) -> Result<String, String>
         key.set_value("", &manifest_str)
             .map_err(|e| format!("Could not write registry value for {subkey}: {e}"))?;
     }
+    // Also register for other installed Chromium browsers if present on this PC
+    for (parent_root, browser_root) in [
+        (r"Software\BraveSoftware\Brave-Browser", r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts"),
+        (r"Software\Chromium", r"Software\Chromium\NativeMessagingHosts"),
+        (r"Software\Vivaldi", r"Software\Vivaldi\NativeMessagingHosts"),
+        (r"Software\Opera Software\Opera Stable", r"Software\Opera Software\Opera Stable\NativeMessagingHosts"),
+    ] {
+        if hkcu.open_subkey(parent_root).is_ok() {
+            let subkey = format!(r"{browser_root}\{NATIVE_HOST_NAME}");
+            if let Ok((key, _)) = hkcu.create_subkey(&subkey) {
+                let _ = key.set_value("", &manifest_str);
+            }
+        }
+    }
 
     Ok(format!(
         "Extension connected for Chrome and Edge (ID: {extension_id}). Reload the extension to activate automatic background downloads."
@@ -154,6 +176,10 @@ pub fn disconnect_extension(data_dir: &Path) -> Result<String, String> {
     for browser_root in [
         r"Software\Google\Chrome\NativeMessagingHosts",
         r"Software\Microsoft\Edge\NativeMessagingHosts",
+        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
+        r"Software\Chromium\NativeMessagingHosts",
+        r"Software\Vivaldi\NativeMessagingHosts",
+        r"Software\Opera Software\Opera Stable\NativeMessagingHosts",
     ] {
         let subkey = format!(r"{browser_root}\{NATIVE_HOST_NAME}");
         let _ = hkcu.delete_subkey_all(&subkey);

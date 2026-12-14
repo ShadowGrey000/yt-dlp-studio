@@ -1,0 +1,717 @@
+<!doctype html>
+<html lang="en" data-theme="emerald" data-density="comfortable">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>yt-dlp Studio</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-root">
+    <!-- TOPBAR + 6-TAB BAR -->
+    <header class="topbar-wrap">
+      <div class="topbar">
+        <div class="brand" id="brand-home">
+          <img src="icons/icon-48.png" alt="yt-dlp Studio">
+          <div>
+            <div class="brand-title">yt-dlp <span>Studio</span></div>
+            <div class="brand-sub">LOCAL DOWNLOAD WORKSPACE · NATIVE RUST</div>
+          </div>
+        </div>
+        <div class="top-right">
+          <span class="status-pill" id="conn-pill">
+            <span class="dot"></span>
+            <span id="conn-label">Connecting…</span>
+          </span>
+          <button type="button" class="btn sm" id="open-desktop-btn" title="Open native Rust desktop app">Open App</button>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Workspace">
+        <button type="button" class="nav-tab active" data-tab="downloader">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2v9M4.5 7.5 8 11l3.5-3.5M3 14h10"/></svg>
+          Downloader
+        </button>
+        <button type="button" class="nav-tab" data-tab="queue">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>
+          Queue
+          <span class="tab-badge" id="badge-queue" hidden>0</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="active">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M1.5 8.5h3L6.5 3l2.5 10 2-4.5h3.5"/></svg>
+          Active
+          <span class="tab-badge" id="badge-active" hidden>0</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="finished">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="6"/><path d="M5.2 8.2 7.2 10.2 11 6"/></svg>
+          Finished
+          <span class="tab-badge" id="badge-finished" hidden>0</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="settings">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2.5 5.5h11M2.5 10.5h11"/><circle cx="6" cy="5.5" r="1.6" fill="currentColor"/><circle cx="10.5" cy="10.5" r="1.6" fill="currentColor"/></svg>
+          Settings
+        </button>
+        <button type="button" class="nav-tab" data-tab="setup">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="10" height="10" rx="2"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/></svg>
+          Setup
+        </button>
+      </nav>
+    </header>
+
+    <!-- SCROLLABLE WORKSPACE -->
+    <main class="workspace-scroll">
+      <!-- TAB 1: DOWNLOADER -->
+      <section id="tab-downloader">
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">LESS TYPING. MORE CONTROL.</p>
+            <h1>Your next download, dialed in.</h1>
+            <p class="view-sub">Configure format &amp; destination on the left. Start, queue, or copy commands on the right.</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn quiet sm" id="reset-settings">Reset settings</button>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <!-- LEFT COLUMN: 01, 02, 03 -->
+          <div class="stack">
+            <!-- 01 Start with a link -->
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title"><span class="step-badge">01</span>Start with a link</h2>
+                <span class="pill accent" id="url-count">0 links</span>
+              </div>
+              <textarea id="urls" rows="3" spellcheck="false" autocomplete="off" placeholder="Paste one or more video/playlist URLs (one per line)…"></textarea>
+              <div class="inline-bar">
+                <span class="muted-note">Active tab capture enabled</span>
+                <div class="inline-links">
+                  <button type="button" class="link-btn" id="use-tab">Use tab</button>
+                  <button type="button" class="link-btn" id="paste-url">Paste</button>
+                  <button type="button" class="link-btn" id="copy-url">Copy URL</button>
+                  <button type="button" class="link-btn" id="sample-url">Sample</button>
+                  <button type="button" class="link-btn" id="clear-urls">Clear</button>
+                </div>
+              </div>
+              <div class="recognition" id="source-recognition">Open a video page or paste a link to get started.</div>
+              <div class="inline-bar" style="margin-top:7px">
+                <label class="check-row"><input type="checkbox" id="autoCapture" checked><span>Auto-capture current tab</span></label>
+                <label class="check-row"><input type="checkbox" id="autoCopyUrl"><span>Auto-copy detected URL</span></label>
+              </div>
+              <div class="divider"></div>
+              <div class="field-row-2">
+                <div class="field">
+                  <label for="playlistMode">Playlist behavior</label>
+                  <select id="playlistMode">
+                    <option value="no-playlist">Single video only</option>
+                    <option value="yes-playlist">Entire playlist</option>
+                    <option value="default">Let yt-dlp decide</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="playlistItems">Playlist items <span class="muted-note">optional</span></label>
+                  <input type="text" id="playlistItems" placeholder="e.g. 1-5, 8, 12">
+                </div>
+              </div>
+              <div class="playlist-bar">
+                <button type="button" class="btn accent-outline sm" id="fetch-playlist-btn">Fetch playlist items</button>
+                <span class="muted-note" id="playlist-status-note">Lists all videos or audios to download &amp; process in parallel.</span>
+              </div>
+              <div class="error-box" id="playlist-error" hidden></div>
+              <div class="playlist-panel" id="playlist-panel" hidden>
+                <div class="playlist-head">
+                  <div class="playlist-title-wrap">
+                    <strong class="playlist-title" id="playlist-title">Playlist</strong>
+                    <div class="muted-note" id="playlist-uploader" hidden></div>
+                  </div>
+                  <div class="playlist-pills">
+                    <span class="pill accent" id="playlist-count-pill">0 videos</span>
+                    <span class="pill" id="playlist-selected-pill">0/0 selected</span>
+                  </div>
+                </div>
+                <div class="inline-bar playlist-toolbar">
+                  <div class="inline-links">
+                    <button type="button" class="link-btn" id="playlist-select-all">Select all</button>
+                    <button type="button" class="link-btn" id="playlist-select-none">Deselect all</button>
+                    <button type="button" class="link-btn" id="playlist-clear">Clear list</button>
+                  </div>
+                </div>
+                <input type="text" id="playlist-filter" class="playlist-filter" placeholder="Filter playlist items by title…" hidden>
+                <div class="playlist-list" id="playlist-list"></div>
+                <div class="muted-note playlist-foot" id="playlist-foot"></div>
+                <div class="playlist-panel-actions">
+                  <button type="button" class="btn primary sm" id="playlist-inline-start">Start playlist (0)</button>
+                  <button type="button" class="btn sm" id="playlist-inline-queue">Add 0 to Queue</button>
+                  <button type="button" class="btn quiet sm" id="playlist-popout-btn">Pop-out picker</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 02 Make it yours -->
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title"><span class="step-badge">02</span>Make it yours</h2>
+                <span class="pill" id="save-state">Saved</span>
+              </div>
+              <div class="mode-grid" id="mode-grid">
+                <button type="button" class="mode-card active" data-mode="video-audio">
+                  <svg viewBox="0 0 20 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="1.5" y="1.5" width="17" height="13" rx="2.5"/><path d="M8 5.2 13 8 8 10.8Z" fill="currentColor" stroke="none"/></svg>
+                  <strong>Video + audio</strong>
+                  <small>Complete picture</small>
+                </button>
+                <button type="button" class="mode-card" data-mode="audio-only">
+                  <svg viewBox="0 0 20 16" fill="currentColor"><rect x="2" y="8" width="2.4" height="6" rx="1"/><rect x="6" y="3" width="2.4" height="11" rx="1"/><rect x="10" y="6" width="2.4" height="8" rx="1"/><rect x="14" y="2" width="2.4" height="12" rx="1"/></svg>
+                  <strong>Audio only</strong>
+                  <small>Just the sound</small>
+                </button>
+                <button type="button" class="mode-card" data-mode="video-only">
+                  <svg viewBox="0 0 20 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="1.5" y="1.5" width="17" height="13" rx="2.5"/><path d="M5.5 1.5v13M14.5 1.5v13M1.5 6h4M14.5 6h4M1.5 10h4M14.5 10h4"/></svg>
+                  <strong>Video only</strong>
+                  <small>No audio track</small>
+                </button>
+              </div>
+              <div class="field" style="margin-bottom:9px">
+                <span class="muted-note">Quick picks</span>
+                <div class="chip-row" id="preset-row">
+                  <button type="button" class="preset-btn" data-preset="mp4">MP4 compatible</button>
+                  <button type="button" class="preset-btn" data-preset="4k">4K video</button>
+                  <button type="button" class="preset-btn" data-preset="mp3">MP3 + cover</button>
+                  <button type="button" class="preset-btn" data-preset="1080">1080p + subtitles</button>
+                </div>
+              </div>
+              <div id="video-fields">
+                <div class="field-row-2">
+                  <div class="field">
+                    <label for="resolution">Preferred resolution</label>
+                    <select id="resolution">
+                      <option value="best">Best available</option>
+                      <option value="2160">2160p · 4K</option>
+                      <option value="1440">1440p · QHD</option>
+                      <option value="1080">1080p · Full HD</option>
+                      <option value="720">720p · HD</option>
+                      <option value="480">480p</option>
+                      <option value="360">360p</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="videoContainer">Video container</label>
+                    <select id="videoContainer">
+                      <option value="default">Automatic</option>
+                      <option value="mp4">MP4</option>
+                      <option value="mkv">MKV</option>
+                      <option value="webm">WebM</option>
+                    </select>
+                  </div>
+                </div>
+                <label class="check-row" style="margin-top:8px">
+                  <input type="checkbox" id="compatible">
+                  <span>Prefer H.264 + AAC for compatible MP4</span>
+                </label>
+              </div>
+              <div id="audio-fields" hidden>
+                <div class="field-row-2">
+                  <div class="field">
+                    <label for="audioFormat">Audio format</label>
+                    <select id="audioFormat">
+                      <option value="mp3">MP3</option>
+                      <option value="m4a">M4A</option>
+                      <option value="opus">Opus</option>
+                      <option value="flac">FLAC</option>
+                      <option value="wav">WAV</option>
+                      <option value="aac">AAC</option>
+                      <option value="vorbis">Vorbis</option>
+                      <option value="alac">ALAC</option>
+                      <option value="best">Keep best audio</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="audioQuality">Audio quality</label>
+                    <select id="audioQuality">
+                      <option value="default">Default</option>
+                      <option value="0">Best variable bitrate</option>
+                      <option value="320K">320 kbps</option>
+                      <option value="192K">192 kbps</option>
+                      <option value="128K">128 kbps</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 03 Give it a home -->
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title"><span class="step-badge">03</span>Give it a home</h2>
+                <span class="pill">Auto-saved</span>
+              </div>
+              <div class="field">
+                <label for="directory">Download folder</label>
+                <div class="input-action">
+                  <input type="text" id="directory" spellcheck="false" placeholder="Leave empty for app folder">
+                  <button type="button" class="btn sm" id="browse-dir">Browse…</button>
+                  <button type="button" class="btn quiet sm" id="open-dir">Open</button>
+                </div>
+                <div class="chip-row" id="recent-folders" style="margin-top:4px"></div>
+              </div>
+              <div class="field">
+                <label for="outputTemplate">Filename template <span class="muted-note">optional</span></label>
+                <input type="text" id="outputTemplate" spellcheck="false" placeholder="%(title)s [%(id)s].%(ext)s">
+                <div class="inline-links" style="margin-top:3px">
+                  <button type="button" class="link-btn" data-tpl="">Default</button>
+                  <button type="button" class="link-btn" data-tpl="%(title)s.%(ext)s">Title only</button>
+                  <button type="button" class="link-btn" data-tpl="%(uploader)s - %(title)s.%(ext)s">Channel + title</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN: RUN & COMMAND + 04 FINISHING TOUCHES -->
+          <div class="stack">
+            <div class="card accent-border">
+              <div class="card-head">
+                <h2 class="card-title"><code style="color:var(--accent)">&gt;_</code> Run &amp; Command</h2>
+                <span class="pill accent"><span class="dot" style="width:6px;height:6px"></span> LIVE PREVIEW</span>
+              </div>
+
+              <div class="action-pair">
+                <button type="button" class="btn dl-action" id="start-download">
+                  <span id="start-download-label">Start download</span>
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 2v9M4.5 7.5 8 11l3.5-3.5M3 14h10"/></svg>
+                </button>
+                <button type="button" class="btn queue-action" id="add-to-queue">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.8"><path d="M8 3v10M3 8h10"/></svg>
+                  <span id="add-queue-label">Add to Queue</span>
+                </button>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="term-bar">
+                <span class="muted-note">Terminal</span>
+                <div style="display:flex;gap:5px">
+                  <select id="shell">
+                    <option value="powershell">PowerShell</option>
+                    <option value="cmd">Windows CMD</option>
+                  </select>
+                  <select id="execMode">
+                    <option value="yt-dlp">yt-dlp</option>
+                    <option value="python">python -m yt_dlp</option>
+                  </select>
+                </div>
+              </div>
+
+              <pre class="cmd-pre" id="output-command"></pre>
+              <div class="error-box" id="validation-box" hidden></div>
+
+              <div style="display:flex;gap:6px">
+                <button type="button" class="btn primary" style="flex:1" id="copy-command">Copy command</button>
+                <button type="button" class="btn" id="save-bat">Save .bat</button>
+              </div>
+
+              <div class="divider"></div>
+              <div class="collapse-head" id="flags-toggle">
+                <span class="muted-note" id="flags-caret">▸ What’s in this command</span>
+                <span class="pill" id="flag-count">0 options</span>
+              </div>
+              <div class="flag-list" id="flag-list" hidden></div>
+            </div>
+
+            <!-- 04 The finishing touches -->
+            <div class="card">
+              <div class="collapse-head" id="advanced-toggle">
+                <div class="card-title">
+                  <span class="step-badge">04</span>
+                  <div>
+                    <div>The finishing touches</div>
+                    <div class="muted-note" style="font-weight:400">Metadata, subtitles, clips &amp; cookies</div>
+                  </div>
+                </div>
+                <span class="muted-note" id="advanced-caret">▸</span>
+              </div>
+              <div id="advanced-body" hidden>
+                <div class="divider"></div>
+                <div class="check-grid">
+                  <label class="check-row"><input type="checkbox" id="thumbnail"><span>Embed thumbnail</span></label>
+                  <label class="check-row"><input type="checkbox" id="metadata"><span>Embed metadata</span></label>
+                  <label class="check-row"><input type="checkbox" id="chapters"><span>Embed chapters</span></label>
+                  <label class="check-row"><input type="checkbox" id="subtitles"><span>Embed subtitles</span></label>
+                </div>
+                <label class="check-row" style="margin-top:7px"><input type="checkbox" id="sponsorblock"><span>Remove sponsored segments (SponsorBlock)</span></label>
+                <div class="field" style="margin-top:8px">
+                  <label for="subtitleLang">Subtitle languages</label>
+                  <input type="text" id="subtitleLang" value="en.*,en" placeholder="e.g. en.*,en">
+                </div>
+                <div class="field-row-2" style="margin-top:8px">
+                  <div class="field">
+                    <label for="clipStart">Clip start</label>
+                    <input type="text" id="clipStart" placeholder="00:01:30">
+                  </div>
+                  <div class="field">
+                    <label for="clipEnd">Clip end</label>
+                    <input type="text" id="clipEnd" placeholder="00:05:00">
+                  </div>
+                </div>
+                <div class="field" style="margin-top:8px">
+                  <label for="cookiesBrowser">Read cookies from</label>
+                  <select id="cookiesBrowser">
+                    <option value="none">No browser cookies</option>
+                    <option value="extension">Current browser (via Extension — works while open)</option>
+                    <option value="chrome">Google Chrome (via Extension while open)</option>
+                    <option value="edge">Microsoft Edge (via Extension while open)</option>
+                    <option value="firefox">Mozilla Firefox</option>
+                    <option value="brave">Brave</option>
+                  </select>
+                </div>
+                <label class="check-row" style="margin-top:8px">
+                  <input type="checkbox" id="youtubeSupport" checked>
+                  <span>YouTube compatibility (--remote-components ejs:github)</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: QUEUE -->
+      <section id="tab-queue" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">BATCH DOWNLOADER</p>
+            <h1>Downloads Queue</h1>
+            <p class="view-sub" id="queue-summary">0 queued · Queue is Ready</p>
+          </div>
+          <div class="head-actions">
+            <div class="chip-row view-switcher"></div>
+            <button type="button" class="btn primary sm" id="queue-start-btn">Start Queue</button>
+            <button type="button" class="btn sm" id="queue-pause-btn" hidden>Pause Queue</button>
+            <button type="button" class="btn sm" id="queue-apply-all">Apply Settings to All</button>
+            <button type="button" class="btn sm" id="queue-clear-btn">Clear Queue</button>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:10px">
+          <div class="inline-bar" style="margin-top:0">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="field-label">Downloading at once:</span>
+              <div class="stepper">
+                <button type="button" class="btn sm" id="q-dl-minus">-</button>
+                <input type="number" id="q-dl-num" min="1" max="32" value="2">
+                <button type="button" class="btn sm" id="q-dl-plus">+</button>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="field-label">Processing (FFmpeg) at once:</span>
+              <div class="stepper">
+                <button type="button" class="btn sm" id="q-pp-minus">-</button>
+                <input type="number" id="q-pp-num" min="1" max="16" value="2">
+                <button type="button" class="btn sm" id="q-pp-plus">+</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:10px">
+          <div class="field">
+            <label for="queue-quick-url">Quick add URL(s) to queue <span class="muted-note">(multiple links added one by one)</span></label>
+            <div class="input-action">
+              <input type="text" id="queue-quick-url" placeholder="Paste one or more HTTP/HTTPS URLs…">
+              <button type="button" class="btn primary sm" id="queue-quick-add">Add to Queue</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="queue-container"></div>
+      </section>
+
+      <!-- TAB 3: ACTIVE DOWNLOADS -->
+      <section id="tab-active" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">LIVE MONITOR</p>
+            <h1>Active Downloads</h1>
+            <p class="view-sub" id="active-summary">Downloading 0/2 · Processing 0/2</p>
+          </div>
+          <div class="head-actions">
+            <div class="chip-row view-switcher"></div>
+            <button type="button" class="btn danger sm" id="stop-all-btn">Stop All</button>
+          </div>
+        </div>
+        <div id="active-container"></div>
+      </section>
+
+      <!-- TAB 4: FINISHED DOWNLOADS -->
+      <section id="tab-finished" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow success">HISTORY</p>
+            <h1>Finished Downloads</h1>
+            <p class="view-sub" id="finished-summary">0 completed · 0 failed · 0 stopped</p>
+          </div>
+          <div class="head-actions">
+            <div class="chip-row view-switcher"></div>
+            <button type="button" class="btn sm" id="clear-finished-btn">Clear List</button>
+          </div>
+        </div>
+
+        <div class="inline-bar" style="margin:0 0 10px">
+          <div class="chip-row" id="finished-filters">
+            <button type="button" class="preset-btn active" data-filter="all">All (0)</button>
+            <button type="button" class="preset-btn" data-filter="completed">Completed (0)</button>
+            <button type="button" class="preset-btn" data-filter="failed">Failed (0)</button>
+            <button type="button" class="preset-btn" data-filter="stopped">Stopped (0)</button>
+          </div>
+          <div class="chip-row">
+            <button type="button" class="btn accent-outline sm" id="resume-stopped-btn" hidden>Resume Stopped</button>
+            <button type="button" class="btn sm" id="redownload-failed-btn" hidden>Redownload Failed</button>
+            <button type="button" class="btn danger sm" id="delete-filtered-btn">Delete All Files</button>
+          </div>
+        </div>
+
+        <div id="finished-container"></div>
+      </section>
+
+      <!-- TAB 5: APP SETTINGS -->
+      <section id="tab-settings" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">PERSONALIZE</p>
+            <h1>App Settings</h1>
+            <p class="view-sub">Synced live with the native Rust desktop app (themes, typography, scale, and concurrency).</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn sm" id="reset-app-settings">Reset to Defaults</button>
+          </div>
+        </div>
+
+        <div class="card accent-border" style="margin-bottom:10px">
+          <div class="card-head">
+            <h2 class="card-title"><span class="step-badge">00</span>Desktop App &amp; Extension Settings Sync</h2>
+            <span class="pill accent" id="sync-mode-pill">Synced</span>
+          </div>
+          <p class="muted-note" style="margin:0 0 8px">
+            Decide whether the Chrome/Edge extension and desktop .exe app share the exact same settings or keep two completely separate profiles. Both always save automatically on close.
+          </p>
+          <div class="chip-row" id="sync-mode-choices">
+            <button type="button" class="preset-btn active" id="sync-mode-synced" data-sync="true">Synced Settings (Same exact settings)</button>
+            <button type="button" class="preset-btn" id="sync-mode-separate" data-sync="false">Separate Settings (Two different profiles)</button>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:10px">
+          <div class="card-head">
+            <h2 class="card-title"><span class="step-badge">01</span>Theme</h2>
+            <span class="pill accent" id="active-theme-pill">Emerald Dark</span>
+          </div>
+          <div class="theme-grid" id="theme-grid"></div>
+        </div>
+
+        <div class="two-col-even">
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title"><span class="step-badge">02</span>Typography &amp; UI Scale</h2>
+            </div>
+            <div class="field">
+              <div class="inline-bar" style="margin:0">
+                <label for="set-font-size">Font size</label>
+                <span class="pill accent" id="font-size-val">13.0 px</span>
+              </div>
+              <input type="range" id="set-font-size" min="10.5" max="17" step="0.5" value="13">
+              <div class="chip-row" id="font-presets">
+                <button type="button" class="preset-btn" data-fs="11.5">Small</button>
+                <button type="button" class="preset-btn" data-fs="13">Default</button>
+                <button type="button" class="preset-btn" data-fs="14.5">Large</button>
+                <button type="button" class="preset-btn" data-fs="16">XL</button>
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="field">
+              <div class="inline-bar" style="margin:0">
+                <label for="set-ui-scale">UI scale (zoom)</label>
+                <span class="pill accent" id="ui-scale-val">100%</span>
+              </div>
+              <input type="range" id="set-ui-scale" min="0.85" max="1.2" step="0.05" value="1">
+              <div class="chip-row" id="scale-presets">
+                <button type="button" class="preset-btn" data-sc="0.9">90%</button>
+                <button type="button" class="preset-btn" data-sc="1">100%</button>
+                <button type="button" class="preset-btn" data-sc="1.1">110%</button>
+                <button type="button" class="preset-btn" data-sc="1.2">120%</button>
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="field">
+              <span class="field-label">Layout spacing</span>
+              <div class="chip-row" id="density-presets">
+                <button type="button" class="preset-btn" data-density="compact">Compact</button>
+                <button type="button" class="preset-btn" data-density="comfortable">Comfortable</button>
+                <button type="button" class="preset-btn" data-density="spacious">Spacious</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title"><span class="step-badge">03</span>Downloads &amp; Queue Behavior</h2>
+            </div>
+            <div class="field">
+              <div class="inline-bar" style="margin:0">
+                <span class="field-label">Max concurrent downloads</span>
+                <span class="pill accent" id="max-dl-pill">2 downloading</span>
+              </div>
+              <div class="chip-row" style="margin-top:4px">
+                <button type="button" class="preset-btn" data-maxdl="1">1</button>
+                <button type="button" class="preset-btn" data-maxdl="2">2</button>
+                <button type="button" class="preset-btn" data-maxdl="3">3</button>
+                <button type="button" class="preset-btn" data-maxdl="4">4</button>
+                <button type="button" class="preset-btn" data-maxdl="8">8</button>
+                <div class="stepper" style="margin-left:auto">
+                  <button type="button" class="btn sm" id="s-dl-minus">-</button>
+                  <input type="number" id="s-dl-num" min="1" max="32" value="2">
+                  <button type="button" class="btn sm" id="s-dl-plus">+</button>
+                </div>
+              </div>
+            </div>
+            <div class="field" style="margin-top:10px">
+              <div class="inline-bar" style="margin:0">
+                <span class="field-label">Max concurrent processing (FFmpeg)</span>
+                <span class="pill accent" id="max-pp-pill">2 processing</span>
+              </div>
+              <div class="chip-row" style="margin-top:4px">
+                <button type="button" class="preset-btn" data-maxpp="1">1</button>
+                <button type="button" class="preset-btn" data-maxpp="2">2</button>
+                <button type="button" class="preset-btn" data-maxpp="3">3</button>
+                <button type="button" class="preset-btn" data-maxpp="4">4</button>
+                <div class="stepper" style="margin-left:auto">
+                  <button type="button" class="btn sm" id="s-pp-minus">-</button>
+                  <input type="number" id="s-pp-num" min="1" max="16" value="2">
+                  <button type="button" class="btn sm" id="s-pp-plus">+</button>
+                </div>
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="stack" style="gap:7px">
+              <label class="check-row"><input type="checkbox" id="set-auto-switch"><span>Switch to Active Downloads automatically when starting a download</span></label>
+              <label class="check-row"><input type="checkbox" id="set-keep-bg" checked><span>Finish active downloads invisibly in the background when closing the app</span></label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: SETUP -->
+      <section id="tab-setup" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">NATIVE RUST COMPANION</p>
+            <h1>Connection &amp; Tools</h1>
+            <p class="view-sub">Connects automatically to yt-dlp Studio via Chrome/Edge Native Messaging.</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn sm" id="refresh-setup">Refresh</button>
+          </div>
+        </div>
+
+        <div class="two-col-even">
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title"><span class="step-badge">01</span>Detected tools</h2>
+              <span class="pill accent" id="engine-version">NATIVE RUST</span>
+            </div>
+            <div id="tools-list"></div>
+            <p class="muted-note" id="setup-message" style="margin-top:8px">Checking local helper…</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title"><span class="step-badge">02</span>Native Host &amp; Manual Key</h2>
+            </div>
+            <p class="muted-note" style="margin:0 0 10px">
+              When connected via <strong>yt-dlp Studio → Setup &amp; Extension</strong>, this extension starts the native Rust host invisibly on demand and syncs all downloads, queues, and themes automatically.
+            </p>
+            <div class="field">
+              <label for="connectionKey">Manual connection key <span class="muted-note">(fallback only)</span></label>
+              <div class="input-action">
+                <input type="password" id="connectionKey" autocomplete="off" spellcheck="false" placeholder="Paste key from yt-dlp Studio">
+                <button type="button" class="btn primary sm" id="connect-manual">Connect</button>
+              </div>
+              <div class="inline-bar">
+                <button type="button" class="link-btn" id="forget-key">Forget saved key</button>
+                <button type="button" class="btn sm" id="setup-open-app">Open Native Desktop App</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- PERSISTENT BOTTOM LIVE PROCESS BAR -->
+    <footer class="bottom-bar" id="bottom-bar">
+      <div class="bottom-left">
+        <span class="dot" id="bottom-dot" style="color:var(--success)"></span>
+        <div class="bottom-meta">
+          <div class="bottom-title" id="bottom-title">No active downloads</div>
+          <div class="bottom-sub" id="bottom-sub">Local API 127.0.0.1:9876</div>
+        </div>
+      </div>
+      <div class="bottom-right" id="bottom-right"></div>
+    </footer>
+  </div>
+
+  <!-- HORIZONTAL TOAST BANNER -->
+  <div class="toast" id="toast" hidden role="status" aria-live="polite">
+    <span class="dot" style="color:var(--accent)"></span>
+    <span class="toast-text" id="toast-text"></span>
+    <button type="button" class="toast-close" id="toast-close" aria-label="Close">x</button>
+  </div>
+
+  <!-- RESUME CONFLICT MODAL -->
+  <div class="modal-backdrop" id="conflict-modal" hidden>
+    <div class="modal-card">
+      <h3><span class="dot" style="color:var(--amber)"></span> An active download is already running</h3>
+      <p id="conflict-active-line"></p>
+      <p id="conflict-target-line" style="color:var(--text);font-weight:600"></p>
+      <p>Would you like to add this download to the Queue, or download it now and move the currently active download to the front of the Queue?</p>
+      <div class="modal-actions">
+        <button type="button" class="btn primary" id="conflict-swap-btn">Download Now (Move Active to Queue)</button>
+        <button type="button" class="btn" id="conflict-queue-btn">Move to Queue</button>
+        <button type="button" class="btn quiet" id="conflict-cancel-btn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PLAYLIST ITEM PICKER MODAL -->
+  <div class="modal-backdrop" id="playlist-modal" hidden>
+    <div class="modal-card wide">
+      <div class="playlist-head" style="margin-bottom:6px">
+        <div class="playlist-title-wrap">
+          <div style="display:flex;align-items:center;gap:7px">
+            <span class="pill accent">PLAYLIST</span>
+            <strong class="playlist-title" id="pl-modal-title" style="font-size:14px">Playlist</strong>
+          </div>
+          <div class="muted-note" id="pl-modal-uploader" hidden style="margin-top:2px"></div>
+        </div>
+        <div class="playlist-pills">
+          <span class="pill accent" id="pl-modal-count">0 videos</span>
+          <span class="pill" id="pl-modal-selected">0/0 selected</span>
+        </div>
+      </div>
+      <p style="margin:0 0 8px">Uncheck any files you want to exclude. Selected files will download together under one playlist group using your parallel Download &amp; Processing limits.</p>
+      <div class="inline-bar" style="margin:0 0 6px">
+        <div class="inline-links">
+          <button type="button" class="link-btn" id="pl-modal-all">Select all</button>
+          <button type="button" class="link-btn" id="pl-modal-none">Deselect all</button>
+          <button type="button" class="link-btn" id="pl-modal-invert">Invert selection</button>
+        </div>
+      </div>
+      <input type="text" id="pl-modal-filter" class="playlist-filter" placeholder="Filter playlist items by title…" style="margin-bottom:7px" hidden>
+      <div class="playlist-list" id="pl-modal-list" style="max-height:260px"></div>
+      <div class="muted-note playlist-foot" id="pl-modal-foot" style="margin-top:6px"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn primary" id="pl-modal-start">Start playlist (0)</button>
+        <button type="button" class="btn" id="pl-modal-queue">Add 0 to Queue</button>
+        <button type="button" class="btn quiet" id="pl-modal-cancel" style="margin-left:auto">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

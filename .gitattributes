@@ -13,3 +13,4 @@
 # GitHub Linguist language detection
 *.rs linguist-detectable=true
 tools/*.cmd linguist-vendored
+extension/** linguist-vendored
