@@ -7,5 +7,6 @@ pub mod model;
 pub mod native_host;
 pub mod runner;
 pub mod server;
+pub mod service_client;
 pub mod theme;
 pub mod tools;

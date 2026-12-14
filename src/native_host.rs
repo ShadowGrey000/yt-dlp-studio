@@ -125,9 +125,13 @@ fn connect_or_spawn(root: &Path, data_dir: &Path, port: u16, client_id: &str) ->
         spawn_once(false).map_err(|e| format!("Could not start background host: {e}"))?;
     }
 
-    for _ in 0..50 {
+    for attempt in 0..50 {
         if let Some(tok) = try_ready(data_dir, port, client_id) {
             return Ok(tok);
+        }
+        // If a previous instance was finishing shutdown on attempt 0, retry spawning once after ~1.6s.
+        if attempt == 8 {
+            let _ = spawn_once(true).or_else(|_| spawn_once(false));
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -147,7 +151,7 @@ pub fn run_stdio_host() -> i32 {
     let result: Result<(), String> = (|| {
         let expected_origin = format!("chrome-extension://{}/", config::read_extension_id(&root));
         let args: Vec<String> = std::env::args().collect();
-        if args.len() < 2 || args[1] != expected_origin {
+        if !args.iter().skip(1).any(|a| a == &expected_origin) {
             return Err(
                 "This native connection is restricted to the yt-dlp Studio extension.".to_string(),
             );

@@ -1,5 +1,6 @@
-YT-DLP STUDIO — NATIVE RUST EDITION (WINDOWS x64)
-Native Rust desktop UI and local download engine for yt-dlp.
+YT-DLP STUDIO v4.1.0 — NATIVE RUST EDITION (WINDOWS x64)
+Native Rust desktop UI, decoupled background download engine, playlist picker/grouping,
+and Chrome/Edge companion extension for yt-dlp.
 No browser window or Python runtime is required to run the desktop app.
 
 QUICK START
@@ -9,17 +10,24 @@ QUICK START
    are not already present.
 3. Double-click yt-dlp-studio.exe to open the native desktop app.
 
+PLAYLISTS & PIPELINED CONCURRENCY
+- Pasting a playlist URL lets you fetch and review every video/audio first so you can
+  choose or exclude items before downloading.
+- Playlist items download and process in parallel according to your Downloading and
+  Processing (FFmpeg) limits while staying grouped under one collapsible Playlist card.
+
 CHROME / EDGE EXTENSION (OPTIONAL)
 1. Extract yt-dlp-chrome-extension.zip and load it via chrome://extensions
    (Developer mode -> Load unpacked).
-2. Open yt-dlp Studio -> Setup & extension -> click Connect Extension
-   (or run: yt-dlp-studio.exe --connect-extension).
+2. Open yt-dlp Studio -> Setup & Extension -> click Add to Chrome / Add to Edge
+   or Connect Native Host (or run: yt-dlp-studio.exe --connect-extension).
 3. To unregister later, click Disconnect Extension
    (or run: yt-dlp-studio.exe --disconnect-extension).
 
 SETTINGS AND BACKGROUND DOWNLOADS
-- Settings and your local connection key are stored in %LOCALAPPDATA%\yt-dlp-studio\connection.json.
+- Settings and your local connection key are stored in %LOCALAPPDATA%\yt-dlp-studio\connection.json
+  (queue/history state is stored in session-state.json).
 - Nothing is added to Windows startup.
-- If you close the window while downloads or browser extension sessions are active,
-  yt-dlp Studio finishes them invisibly in the background and then exits automatically.
+- Closing the desktop window never interrupts active downloads or browser extension sessions;
+  the background engine finishes active work and exits automatically once idle.
 - Do not share connection.json or your connection key.

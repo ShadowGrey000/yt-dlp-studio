@@ -175,7 +175,7 @@ impl DownloadSettings {
         }
         if !matches!(
             self.cookies_browser.as_str(),
-            "none" | "chrome" | "edge" | "firefox" | "brave"
+            "none" | "extension" | "chrome" | "edge" | "firefox" | "brave"
         ) {
             self.cookies_browser = "none".to_string();
         }
@@ -318,6 +318,24 @@ pub fn extract_recognized_links(text: &str) -> Vec<String> {
     out
 }
 
+pub fn is_likely_playlist_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let path = parsed.path().to_ascii_lowercase();
+    if parsed
+        .query_pairs()
+        .any(|(k, v)| k.eq_ignore_ascii_case("list") && !v.trim().is_empty())
+    {
+        return true;
+    }
+    path.contains("/playlist")
+        || path.contains("/sets/")
+        || path.contains("/album/")
+        || path.contains("/albums/")
+        || path.contains("/showcase/")
+}
+
 pub fn recognize_source_label(raw_urls: &str) -> String {
     let links = extract_recognized_links(raw_urls);
     if links.is_empty() {
@@ -334,13 +352,16 @@ pub fn recognize_source_label(raw_urls: &str) -> String {
                 "music.youtube.com" => "YouTube Music",
                 other => other,
             };
+            if is_likely_playlist_url(&links[0]) {
+                return format!("{site} · playlist link recognized — fetch items to list & download in parallel");
+            }
             return format!("{site} · link recognized");
         }
     }
     format!("{} links recognized · ready to download", links.len())
 }
 
-fn is_valid_url(raw: &str) -> bool {
+pub fn is_valid_url(raw: &str) -> bool {
     if raw.len() > 8192 {
         return false;
     }
@@ -714,7 +735,13 @@ pub fn build_preview(settings: &DownloadSettings, raw_urls: &str) -> CommandPrev
         );
     }
 
-    if settings.cookies_browser != "none" {
+    if settings.cookies_browser == "extension" {
+        add(
+            "--cookies",
+            Some("<extension-session-cookies.txt>".to_string()),
+            "Forward active browser cookies from the Chrome/Edge extension (works while Chrome is open).",
+        );
+    } else if settings.cookies_browser != "none" {
         add(
             "--cookies-from-browser",
             Some(settings.cookies_browser.clone()),
@@ -810,6 +837,7 @@ pub struct ValidatedJobSpec {
     pub args: Vec<String>,
     pub clip_requested: bool,
     pub clip_duration_seconds: Option<f64>,
+    pub cookies_txt: Option<String>,
 }
 
 fn json_text(data: &Map<String, Value>, name: &str, default: &str, limit: usize) -> Result<String, String> {
@@ -998,13 +1026,29 @@ pub fn build_execution_spec(data: &Map<String, Value>) -> Result<ValidatedJobSpe
         args.push("ffmpeg_o:-progress pipe:1 -nostats".into());
     }
 
+    let cookies_txt: Option<String> = match data.get("cookiesTxt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.len() > 393_216 {
+                return Err("Cookie payload is too large.".to_string());
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => return Err("Invalid cookiesTxt.".to_string()),
+    };
+
     let browser = json_choice(
         data,
         "cookiesBrowser",
-        &["none", "chrome", "edge", "firefox", "brave"],
+        &["none", "extension", "chrome", "edge", "firefox", "brave"],
         "none",
     )?;
-    if browser != "none" {
+    if cookies_txt.is_none() && browser != "none" && browser != "extension" {
         args.push("--cookies-from-browser".into());
         args.push(browser);
     }
@@ -1047,6 +1091,7 @@ pub fn build_execution_spec(data: &Map<String, Value>) -> Result<ValidatedJobSpe
         args,
         clip_requested,
         clip_duration_seconds,
+        cookies_txt,
     })
 }
 

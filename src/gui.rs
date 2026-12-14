@@ -1,10 +1,9 @@
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Vec2, ViewportCommand,
+    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,10 +13,11 @@ use crate::extension_reg::{self, BrowserKind, ExtensionRegistrationStatus};
 use crate::icons::{self, TabIcon};
 use crate::model::{
     build_payload_from_gui, build_preview, extract_recognized_links, generate_bat_script,
-    normalize_directory, recognize_source_label, CommandPreview, DownloadSettings, Preset,
+    is_likely_playlist_url, normalize_directory, recognize_source_label, CommandPreview,
+    DownloadSettings, Preset,
 };
-use crate::runner::{JobSnapshot, JobStatus, QueueItemSummary};
-use crate::server::AppState;
+use crate::runner::{JobSnapshot, JobStatus, PlaylistEntry, PlaylistFetchResult, QueueItemSummary};
+use crate::service_client::ServiceClient;
 use crate::theme::{self, ThemePalette, ALL_THEMES};
 use crate::tools::{detect_tools, ToolStatus};
 
@@ -46,6 +46,7 @@ enum BgEvent {
     QueueFolderPicked(String, Option<PathBuf>),
     BatSaved(Result<PathBuf, String>),
     ExtensionExported(Result<PathBuf, String>),
+    PlaylistFetched(String, Result<PlaylistFetchResult, String>),
 }
 
 pub fn load_window_icon() -> Option<egui::IconData> {
@@ -58,7 +59,7 @@ pub fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
-pub fn run_gui(state: Arc<AppState>) -> Result<(), String> {
+pub fn run_gui_client(client: Arc<ServiceClient>) -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("yt-dlp Studio")
         .with_inner_size([1280.0, 860.0])
@@ -72,25 +73,22 @@ pub fn run_gui(state: Arc<AppState>) -> Result<(), String> {
         ..Default::default()
     };
 
-    state.window_open.store(true, Ordering::SeqCst);
-    state.background_mode.store(false, Ordering::SeqCst);
-
-    let app_state = state.clone();
+    let app_client = client.clone();
     let res = eframe::run_native(
         "yt-dlp Studio",
         options,
-        Box::new(move |cc| Ok(Box::new(StudioApp::new(cc, app_state)))),
+        Box::new(move |cc| Ok(Box::new(StudioApp::new(cc, app_client)))),
     );
 
-    state.window_open.store(false, Ordering::SeqCst);
     res.map_err(|e| format!("GUI error: {e}"))
 }
 
 struct StudioApp {
-    state: Arc<AppState>,
+    state: Arc<ServiceClient>,
     tab: ActiveTab,
     settings: DownloadSettings,
     app_settings: AppSettings,
+    sync_settings: bool,
     palette: ThemePalette,
     urls_text: String,
     queue_quick_url: String,
@@ -106,8 +104,6 @@ struct StudioApp {
     dirty_since: Option<Instant>,
     app_settings_dirty_since: Option<Instant>,
     toast: Option<(String, Instant)>,
-    hidden_in_background: bool,
-    allow_close: bool,
     logo_texture: Option<TextureHandle>,
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: mpsc::Receiver<BgEvent>,
@@ -121,19 +117,32 @@ struct StudioApp {
     queue_edit_settings: DownloadSettings,
     finished_filter: FinishedFilter,
     pending_resume_conflict: Option<(String, String, bool)>,
+    seen_app_settings_rev: u64,
+    seen_prefs_rev: u64,
+    seen_sync_mode_rev: u64,
+    pref_seq: i64,
+    // Playlist fetch & selection list state
+    playlist_fetching: bool,
+    playlist_fetched_url: Option<String>,
+    playlist_title: String,
+    playlist_uploader: Option<String>,
+    playlist_is_playlist: bool,
+    playlist_entries: Vec<PlaylistEntry>,
+    playlist_selected: HashSet<usize>,
+    playlist_filter: String,
+    playlist_error: Option<String>,
+    playlist_modal_open: bool,
+    playlist_open_modal_on_fetch: bool,
+    collapsed_playlists: HashSet<String>,
 }
 
 impl StudioApp {
-    fn new(cc: &eframe::CreationContext<'_>, state: Arc<AppState>) -> Self {
-        let prefs = config::load_preferences(&state.data_dir);
+    fn new(cc: &eframe::CreationContext<'_>, state: Arc<ServiceClient>) -> Self {
+        let sync_settings = config::load_sync_settings(&state.data_dir);
+        let prefs = config::load_preferences_for_scope(&state.data_dir, "desktop");
         let settings = DownloadSettings::from_json_map(&prefs.settings);
-        let app_settings = config::load_app_settings(&state.data_dir);
-
-        state.jobs.set_max_concurrent(app_settings.max_concurrent);
-        state
-            .jobs
-            .set_max_concurrent_processing(app_settings.max_concurrent_processing);
-        state.jobs.set_auto_start_queue(app_settings.auto_start_queue);
+        let app_settings = config::load_app_settings_for_scope(&state.data_dir, "desktop");
+        let snap = state.snapshot();
 
         let palette = theme::apply_app_settings(&cc.egui_ctx, &app_settings);
         let tools = detect_tools(&state.root);
@@ -154,6 +163,7 @@ impl StudioApp {
             tab: ActiveTab::Downloader,
             settings,
             app_settings,
+            sync_settings,
             palette,
             urls_text: prefs.urls,
             queue_quick_url: String::new(),
@@ -169,8 +179,6 @@ impl StudioApp {
             dirty_since: None,
             app_settings_dirty_since: None,
             toast: None,
-            hidden_in_background: false,
-            allow_close: false,
             logo_texture,
             bg_tx,
             bg_rx,
@@ -182,6 +190,22 @@ impl StudioApp {
             queue_edit_settings: DownloadSettings::default(),
             finished_filter: FinishedFilter::All,
             pending_resume_conflict: None,
+            seen_app_settings_rev: snap.app_settings_rev,
+            seen_prefs_rev: snap.prefs_rev,
+            seen_sync_mode_rev: snap.sync_mode_rev,
+            pref_seq: 0,
+            playlist_fetching: false,
+            playlist_fetched_url: None,
+            playlist_title: String::new(),
+            playlist_uploader: None,
+            playlist_is_playlist: false,
+            playlist_entries: Vec::new(),
+            playlist_selected: HashSet::new(),
+            playlist_filter: String::new(),
+            playlist_error: None,
+            playlist_modal_open: false,
+            playlist_open_modal_on_fetch: false,
+            collapsed_playlists: HashSet::new(),
         }
     }
 
@@ -197,19 +221,11 @@ impl StudioApp {
     fn mark_app_settings_dirty(&mut self, ctx: &egui::Context) {
         self.app_settings.sanitize();
         self.palette = theme::apply_app_settings(ctx, &self.app_settings);
-        self.state
-            .jobs
-            .set_max_concurrent(self.app_settings.max_concurrent);
-        self.state
-            .jobs
-            .set_max_concurrent_processing(self.app_settings.max_concurrent_processing);
-        self.state
-            .jobs
-            .set_auto_start_queue(self.app_settings.auto_start_queue);
         self.app_settings_dirty_since = Some(Instant::now());
     }
 
     fn persist_now(&mut self) {
+        self.pref_seq += 1;
         let prefs = SavedPreferences {
             settings: self.settings.to_json_map(),
             urls: self.urls_text.clone(),
@@ -217,17 +233,34 @@ impl StudioApp {
             ui: UiPreferences {
                 advanced_open: self.advanced_open,
             },
-            job: self.state.jobs.active_job_id(),
+            job: self.state.active_job_id(),
         };
-        match config::save_preferences(&self.state.data_dir, &prefs) {
-            Ok(()) => self.save_state_label = "All settings saved".to_string(),
+        let res = self
+            .state
+            .save_preferences(&prefs, self.pref_seq)
+            .or_else(|_| config::save_preferences_for_scope(&self.state.data_dir, "desktop", &prefs));
+        match res {
+            Ok(()) => {
+                self.seen_prefs_rev = self.state.snapshot().prefs_rev;
+                self.save_state_label = "All settings saved".to_string();
+            }
             Err(_) => self.save_state_label = "Could not save settings".to_string(),
         }
         self.dirty_since = None;
     }
 
     fn persist_app_settings_now(&mut self) {
-        let _ = config::save_app_settings(&self.state.data_dir, &self.app_settings);
+        let _ = self
+            .state
+            .save_app_settings(&self.app_settings)
+            .or_else(|_| {
+                config::save_app_settings_for_scope(
+                    &self.state.data_dir,
+                    "desktop",
+                    &self.app_settings,
+                )
+            });
+        self.seen_app_settings_rev = self.state.snapshot().app_settings_rev;
         self.app_settings_dirty_since = None;
     }
 
@@ -347,72 +380,253 @@ impl StudioApp {
         build_payload_from_gui(&settings_copy, &preview.urls)
     }
 
-    fn start_download(&mut self, preview: &CommandPreview) {
-        if !preview.errors.is_empty() || preview.urls.is_empty() {
+    fn clear_playlist_state(&mut self) {
+        self.playlist_fetching = false;
+        self.playlist_fetched_url = None;
+        self.playlist_title.clear();
+        self.playlist_uploader = None;
+        self.playlist_is_playlist = false;
+        self.playlist_entries.clear();
+        self.playlist_selected.clear();
+        self.playlist_filter.clear();
+        self.playlist_error = None;
+        self.playlist_modal_open = false;
+        self.playlist_open_modal_on_fetch = false;
+    }
+
+    fn has_active_playlist_for_preview(&self, preview: &CommandPreview) -> bool {
+        if self.playlist_entries.is_empty() {
+            return false;
+        }
+        let Some(ref fetched) = self.playlist_fetched_url else {
+            return false;
+        };
+        preview.urls.len() == 1 && preview.urls[0] == *fetched
+    }
+
+    fn selected_playlist_entries(&self) -> Vec<PlaylistEntry> {
+        self.playlist_entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.playlist_selected.contains(idx))
+            .map(|(_, e)| e.clone())
+            .collect()
+    }
+
+    fn should_auto_expand_playlist(&self, preview: &CommandPreview) -> bool {
+        if preview.urls.len() != 1 {
+            return false;
+        }
+        self.settings.playlist_mode == "yes-playlist"
+            || (self.settings.playlist_mode == "default"
+                && is_likely_playlist_url(&preview.urls[0]))
+    }
+
+    fn fetch_playlist_async(&mut self, url: String, open_modal_when_ready: bool) {
+        if self.settings.playlist_mode == "no-playlist" {
+            self.settings.playlist_mode = "yes-playlist".to_string();
+            self.mark_dirty();
+        }
+        self.playlist_fetching = true;
+        self.playlist_fetched_url = Some(url.clone());
+        self.playlist_error = None;
+        self.playlist_open_modal_on_fetch = open_modal_when_ready;
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("url".to_string(), serde_json::Value::String(url.clone()));
+        if !self.settings.playlist_items.trim().is_empty() {
+            payload.insert(
+                "playlistItems".to_string(),
+                serde_json::Value::String(self.settings.playlist_items.trim().to_string()),
+            );
+        }
+        payload.insert(
+            "execMode".to_string(),
+            serde_json::Value::String(self.settings.exec_mode.clone()),
+        );
+        payload.insert(
+            "cookiesBrowser".to_string(),
+            serde_json::Value::String(self.settings.cookies_browser.clone()),
+        );
+        payload.insert(
+            "youtubeSupport".to_string(),
+            serde_json::Value::Bool(self.settings.youtube_support),
+        );
+
+        let client = self.state.clone();
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let res = client.fetch_playlist(&payload);
+            let _ = tx.send(BgEvent::PlaylistFetched(url, res));
+        });
+    }
+
+    fn build_playlist_batch_payload(
+        &self,
+        preview: &CommandPreview,
+        entries: &[PlaylistEntry],
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut settings_copy = self.settings.clone();
+        settings_copy.directory = preview.normalized_directory.clone();
+        settings_copy.output_template = preview.normalized_template.clone();
+        settings_copy.playlist_mode = "no-playlist".to_string();
+        settings_copy.playlist_items.clear();
+
+        let mut map = settings_copy.to_json_map();
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "url": e.url,
+                    "title": e.title,
+                    "index": e.index,
+                })
+            })
+            .collect();
+        let pl_title = if self.playlist_title.trim().is_empty() {
+            "Playlist".to_string()
+        } else {
+            self.playlist_title.trim().to_string()
+        };
+        map.insert(
+            "playlistId".to_string(),
+            serde_json::Value::String(uuid::Uuid::new_v4().to_string()),
+        );
+        map.insert(
+            "playlistTitle".to_string(),
+            serde_json::Value::String(pl_title),
+        );
+        map.insert(
+            "playlistTotal".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(entries.len() as u64)),
+        );
+        map.insert("items".to_string(), serde_json::Value::Array(items));
+        map.insert("expandedPlaylist".to_string(), serde_json::Value::Bool(true));
+        map
+    }
+
+    fn start_playlist_entries(&mut self, preview: &CommandPreview, entries: &[PlaylistEntry]) {
+        if entries.is_empty() {
+            self.toast("Select at least one playlist item.");
             return;
         }
         if !preview.normalized_directory.is_empty() {
             self.add_recent_folder(&preview.normalized_directory);
         }
-
-        // Start each URL as its own individual job up to concurrency limits,
-        // and queue any overflow automatically (with the queue started).
-        let mut started = 0usize;
-        let mut queued = 0usize;
-        let mut first_err: Option<String> = None;
-
-        for url in &preview.urls {
-            let mut single_settings = self.settings.clone();
-            single_settings.directory = preview.normalized_directory.clone();
-            single_settings.output_template = preview.normalized_template.clone();
-            let single_payload = build_payload_from_gui(&single_settings, &[url.clone()]);
-
-            match self.state.jobs.start_job(&single_payload) {
-                Ok(job_id) => {
-                    self.expanded_logs.insert(job_id);
-                    started += 1;
+        let payload = self.build_playlist_batch_payload(preview, entries);
+        match self.state.start_batch(&payload) {
+            Ok((job_ids, queued)) => {
+                let started = job_ids.len();
+                for jid in job_ids {
+                    self.expanded_logs.insert(jid);
                 }
-                Err((409, _)) => match self.state.jobs.enqueue_per_link(&single_payload) {
-                    Ok(ids) => queued += ids.len(),
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                },
-                Err((_, e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+                self.persist_now();
+                if self.app_settings.auto_switch_to_active && started > 0 {
+                    self.tab = ActiveTab::Active;
+                }
+                if started > 0 && queued > 0 {
+                    self.toast(format!(
+                        "Started {started} download(s) and queued {queued} remaining (DL max {} · Processing max {}).",
+                        self.app_settings.max_concurrent,
+                        self.app_settings.max_concurrent_processing
+                    ));
+                } else if started > 0 {
+                    self.toast(format!(
+                        "Started {started} playlist download{}.",
+                        if started == 1 { "" } else { "s" }
+                    ));
+                } else if queued > 0 {
+                    self.toast(format!(
+                        "Limits busy — queued {queued} playlist item(s) and started the queue."
+                    ));
                 }
             }
+            Err((_, err)) => self.toast(err),
+        }
+    }
+
+    fn queue_playlist_entries(&mut self, preview: &CommandPreview, entries: &[PlaylistEntry]) {
+        if entries.is_empty() {
+            self.toast("Select at least one playlist item.");
+            return;
+        }
+        let payload = self.build_playlist_batch_payload(preview, entries);
+        match self.state.enqueue_per_link(&payload) {
+            Ok(ids) => {
+                if !preview.normalized_directory.is_empty() {
+                    self.add_recent_folder(&preview.normalized_directory);
+                }
+                let n = ids.len();
+                if self.state.is_queue_running() {
+                    self.toast(format!(
+                        "Added {n} playlist item{} to the active queue.",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    self.toast(format!(
+                        "Added {n} playlist item{} to Queue. Open Queue and click Start Queue.",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+            Err(err) => self.toast(err),
+        }
+    }
+
+    fn start_download(&mut self, preview: &CommandPreview) {
+        if !preview.errors.is_empty() || preview.urls.is_empty() {
+            return;
+        }
+        if self.playlist_fetching {
+            self.toast("Still fetching playlist items…");
+            return;
+        }
+        if self.has_active_playlist_for_preview(preview) {
+            let selected = self.selected_playlist_entries();
+            self.start_playlist_entries(preview, &selected);
+            return;
+        }
+        if self.should_auto_expand_playlist(preview) {
+            let url = preview.urls[0].clone();
+            self.fetch_playlist_async(url, true);
+            self.toast("Fetching playlist items so you can choose or exclude files first…");
+            return;
         }
 
-        if queued > 0 {
-            self.state.jobs.start_queue();
+        if !preview.normalized_directory.is_empty() {
+            self.add_recent_folder(&preview.normalized_directory);
         }
-        self.persist_now();
 
-        if let Some(err) = first_err {
-            self.toast(err);
-        } else if started > 0 && queued > 0 {
-            if self.app_settings.auto_switch_to_active {
-                self.tab = ActiveTab::Active;
+        let payload = self.build_current_payload(preview);
+        match self.state.start_batch(&payload) {
+            Ok((job_ids, queued)) => {
+                let started = job_ids.len();
+                for jid in job_ids {
+                    self.expanded_logs.insert(jid);
+                }
+                self.persist_now();
+
+                if started > 0 && queued > 0 {
+                    if self.app_settings.auto_switch_to_active {
+                        self.tab = ActiveTab::Active;
+                    }
+                    self.toast(format!(
+                        "Started {started} download(s) and queued {queued} remaining."
+                    ));
+                } else if started > 0 {
+                    if self.app_settings.auto_switch_to_active {
+                        self.tab = ActiveTab::Active;
+                    } else {
+                        self.toast(format!(
+                            "Started {started} download{}. Track progress below or in Active Downloads.",
+                            if started == 1 { "" } else { "s" }
+                        ));
+                    }
+                } else if queued > 0 {
+                    self.toast(format!("Concurrency limit reached — queued {queued} item(s)."));
+                }
             }
-            self.toast(format!(
-                "Started {started} download(s) and queued {queued} remaining."
-            ));
-        } else if started > 0 {
-            if self.app_settings.auto_switch_to_active {
-                self.tab = ActiveTab::Active;
-            } else {
-                self.toast(format!(
-                    "Started {started} download{}. Track progress below or in Active Downloads.",
-                    if started == 1 { "" } else { "s" }
-                ));
-            }
-        } else if queued > 0 {
-            self.toast(format!("Concurrency limit reached — queued {queued} item(s)."));
+            Err((_, err)) => self.toast(err),
         }
     }
 
@@ -420,14 +634,30 @@ impl StudioApp {
         if !preview.errors.is_empty() || preview.urls.is_empty() {
             return;
         }
+        if self.playlist_fetching {
+            self.toast("Still fetching playlist items…");
+            return;
+        }
+        if self.has_active_playlist_for_preview(preview) {
+            let selected = self.selected_playlist_entries();
+            self.queue_playlist_entries(preview, &selected);
+            return;
+        }
+        if self.should_auto_expand_playlist(preview) {
+            let url = preview.urls[0].clone();
+            self.fetch_playlist_async(url, true);
+            self.toast("Fetching playlist items so you can choose or exclude files first…");
+            return;
+        }
+
         let payload = self.build_current_payload(preview);
-        match self.state.jobs.enqueue_per_link(&payload) {
+        match self.state.enqueue_per_link(&payload) {
             Ok(ids) => {
                 if !preview.normalized_directory.is_empty() {
                     self.add_recent_folder(&preview.normalized_directory);
                 }
                 let n = ids.len();
-                if self.state.jobs.is_queue_running() {
+                if self.state.is_queue_running() {
                     self.toast(format!(
                         "Added {n} item{} to the active queue.",
                         if n == 1 { "" } else { "s" }
@@ -468,7 +698,7 @@ impl StudioApp {
         clean.output_template = preview.normalized_template.clone();
         let payload = build_payload_from_gui(&clean, &preview.urls);
 
-        match self.state.jobs.update_queue_item(id, &payload) {
+        match self.state.update_queue_item(id, &payload) {
             Ok(()) => {
                 if !clean.directory.is_empty() {
                     self.add_recent_folder(&clean.directory);
@@ -537,10 +767,48 @@ impl StudioApp {
                     self.toast("Extension saved. Unzip it, then click Load unpacked in Chrome/Edge.")
                 }
                 BgEvent::ExtensionExported(Err(e)) => self.toast(e),
+                BgEvent::PlaylistFetched(req_url, result) => {
+                    if self.playlist_fetched_url.as_deref() != Some(req_url.as_str()) {
+                        continue;
+                    }
+                    self.playlist_fetching = false;
+                    let open_modal = self.playlist_open_modal_on_fetch;
+                    self.playlist_open_modal_on_fetch = false;
+                    match result {
+                        Ok(res) => {
+                            let count = res.entries.len();
+                            self.playlist_title = res.title;
+                            self.playlist_uploader = res.uploader;
+                            self.playlist_is_playlist = res.is_playlist;
+                            self.playlist_entries = res.entries;
+                            self.playlist_selected = (0..count).collect();
+                            self.playlist_filter.clear();
+                            self.playlist_error = None;
+                            if open_modal && count > 0 {
+                                self.playlist_modal_open = true;
+                            }
+
+                            let media_word = if self.settings.download_mode == "audio-only" {
+                                if count == 1 { "audio" } else { "audios" }
+                            } else if count == 1 {
+                                "video"
+                            } else {
+                                "videos"
+                            };
+                            self.toast(format!(
+                                "Fetched {count} playlist {media_word} — choose or exclude items, then start or queue."
+                            ));
+                        }
+                        Err(err) => {
+                            self.playlist_error = Some(err.clone());
+                            self.toast(err);
+                        }
+                    }
+                }
             }
         }
 
-        let jobs = self.state.jobs.list_jobs();
+        let jobs = self.state.list_jobs();
         let mut current_running = HashSet::new();
         for job in &jobs {
             if !job.status.is_terminal() {
@@ -589,56 +857,60 @@ impl StudioApp {
     }
 
     fn handle_window_lifecycle(&mut self, ctx: &egui::Context) {
-        if self.state.open_gui_requested.swap(false, Ordering::SeqCst) {
-            self.hidden_in_background = false;
-            self.state.window_open.store(true, Ordering::SeqCst);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-        }
-
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            // Always flush all settings before closing; background service keeps downloads & extension alive!
             self.persist_now();
             self.persist_app_settings_now();
-            let active_work =
-                self.state.jobs.has_active_job() || self.state.active_native_clients() > 0;
-            if active_work && self.app_settings.keep_running_in_background {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                self.hidden_in_background = true;
-                self.state.window_open.store(false, Ordering::SeqCst);
-            } else {
-                self.state.window_open.store(false, Ordering::SeqCst);
-                self.state.exiting.store(true, Ordering::SeqCst);
-                self.allow_close = true;
-            }
-        }
-
-        if self.hidden_in_background {
-            if self.state.ready_to_close() {
-                self.state.exiting.store(true, Ordering::SeqCst);
-                self.allow_close = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(400));
-            }
         }
     }
 }
 
 impl eframe::App for StudioApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_now();
+        self.persist_app_settings_now();
+        self.state.release_and_stop();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_window_lifecycle(ctx);
         self.poll_events_and_notifications();
 
-        let active_count = self.state.jobs.active_count();
-        let finished_count = self.state.jobs.finished_count();
-        let queue_count = self.state.jobs.queue_count();
+        let snap = self.state.snapshot();
+        if snap.sync_mode_rev != self.seen_sync_mode_rev {
+            self.seen_sync_mode_rev = snap.sync_mode_rev;
+            self.sync_settings = snap.sync_settings;
+            self.app_settings = config::load_app_settings_for_scope(&self.state.data_dir, "desktop");
+            self.palette = theme::apply_app_settings(ctx, &self.app_settings);
+            let prefs = config::load_preferences_for_scope(&self.state.data_dir, "desktop");
+            self.settings = DownloadSettings::from_json_map(&prefs.settings);
+            self.recent_folders = prefs.recent.into_iter().take(5).collect();
+            self.advanced_open = prefs.ui.advanced_open;
+            self.seen_app_settings_rev = snap.app_settings_rev;
+            self.seen_prefs_rev = snap.prefs_rev;
+        } else if self.sync_settings {
+            if snap.app_settings_rev != self.seen_app_settings_rev && self.app_settings_dirty_since.is_none() {
+                self.seen_app_settings_rev = snap.app_settings_rev;
+                self.app_settings = config::load_app_settings_for_scope(&self.state.data_dir, "desktop");
+                self.palette = theme::apply_app_settings(ctx, &self.app_settings);
+            }
+            if snap.prefs_rev != self.seen_prefs_rev && self.dirty_since.is_none() {
+                self.seen_prefs_rev = snap.prefs_rev;
+                let prefs = config::load_preferences_for_scope(&self.state.data_dir, "desktop");
+                self.settings = DownloadSettings::from_json_map(&prefs.settings);
+                self.recent_folders = prefs.recent.into_iter().take(5).collect();
+                self.advanced_open = prefs.ui.advanced_open;
+            }
+        }
+
+        let active_count = snap.active_count;
+        let finished_count = snap.finished_count;
+        let queue_count = snap.queue_count;
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
 
         // Smooth 60 FPS animation whenever any download is running or animating
-        let mut any_animating = active_count > 0;
-        if let Some(primary) = self.state.jobs.primary_process() {
+        let mut any_animating = active_count > 0 || self.playlist_fetching;
+        if let Some(primary) = snap.primary {
             let (_, moving) = self.smooth_progress(&primary, dt);
             any_animating |= moving;
         }
@@ -652,6 +924,13 @@ impl eframe::App for StudioApp {
 
         let p = self.palette;
         let preview = build_preview(&self.settings, &self.urls_text);
+        if !self.playlist_fetching {
+            if let Some(ref fetched_url) = self.playlist_fetched_url {
+                if preview.urls.len() != 1 || preview.urls[0] != *fetched_url {
+                    self.clear_playlist_state();
+                }
+            }
+        }
 
         // TOP HEADER + CLICKABLE NAVIGATION TABS
         egui::TopBottomPanel::top("topbar")
@@ -873,6 +1152,9 @@ impl eframe::App for StudioApp {
 
         // RESUME / REDOWNLOAD CONFLICT MODAL
         self.render_resume_conflict_modal(ctx);
+
+        // PLAYLIST ITEM PICKER MODAL (choose / exclude files before downloading)
+        self.render_playlist_picker_modal(ctx);
     }
 }
 
@@ -890,9 +1172,9 @@ impl StudioApp {
         dt: f32,
     ) {
         let p = self.palette;
-        let primary = self.state.jobs.primary_process();
-        let dl_cnt = self.state.jobs.downloading_count();
-        let pp_cnt = self.state.jobs.processing_count();
+        let primary = self.state.primary_process();
+        let dl_cnt = self.state.downloading_count();
+        let pp_cnt = self.state.processing_count();
 
         egui::TopBottomPanel::bottom("process_bar")
             .frame(
@@ -959,7 +1241,7 @@ impl StudioApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if running {
                                 if compact_danger_button(ui, &p, "Stop").clicked() {
-                                    let _ = self.state.jobs.cancel_job(&job.job_id);
+                                    let _ = self.state.cancel_job(&job.job_id);
                                     self.toast("Stopping download…");
                                 }
                             }
@@ -1014,7 +1296,7 @@ impl StudioApp {
                                 .size(11.0)
                                 .color(p.muted),
                         );
-                        let ext_clients = self.state.active_native_clients();
+                        let ext_clients = self.state.active_extension_clients();
                         if ext_clients > 0 {
                             ui.label(RichText::new("·").size(11.0).color(p.accent));
                             ui.label(
@@ -1300,6 +1582,293 @@ impl StudioApp {
                     );
                 });
             });
+
+            // Playlist fetch bar & interactive fetched items list
+            ui.add_space(8.0);
+            let can_fetch_playlist = preview.urls.len() == 1 && !url_err && !self.playlist_fetching;
+            let single_is_playlist =
+                preview.urls.len() == 1 && is_likely_playlist_url(&preview.urls[0]);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_enabled_ui(can_fetch_playlist, |ui| {
+                    let btn_label = if self.playlist_fetching {
+                        "Fetching playlist…"
+                    } else if self.has_active_playlist_for_preview(preview) {
+                        "Refresh playlist"
+                    } else {
+                        "Fetch playlist items"
+                    };
+                    if compact_accent_outline_button(ui, &p, btn_label).clicked() {
+                        if let Some(url) = preview.urls.first().cloned() {
+                            self.fetch_playlist_async(url, false);
+                        }
+                    }
+                });
+                if self.playlist_fetching {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Reading playlist entries from yt-dlp…")
+                            .size(11.0)
+                            .color(p.accent),
+                    );
+                } else if single_is_playlist && self.playlist_entries.is_empty() {
+                    ui.label(
+                        RichText::new("Playlist detected — fetch to view all items and download/process in parallel.")
+                            .size(10.5)
+                            .color(p.muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Lists every video or audio so files download & process in parallel.")
+                            .size(10.5)
+                            .color(p.muted),
+                    );
+                }
+            });
+
+            if let Some(ref pl_err) = self.playlist_error {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(p.danger_bg)
+                    .stroke(Stroke::new(1.0_f32, p.danger_border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(pl_err).size(11.0).color(p.danger));
+                    });
+            }
+
+            if self.has_active_playlist_for_preview(preview) {
+                ui.add_space(8.0);
+                let total_entries = self.playlist_entries.len();
+                let selected_count = self.playlist_selected.len();
+                let is_audio = self.settings.download_mode == "audio-only";
+                let media_plural = if is_audio {
+                    if total_entries == 1 { "audio" } else { "audios" }
+                } else if total_entries == 1 {
+                    "video"
+                } else {
+                    "videos"
+                };
+                let media_tag = if is_audio { "AUDIO" } else { "VIDEO" };
+
+                Frame::new()
+                    .fill(p.surface_raised)
+                    .stroke(Stroke::new(1.0_f32, p.border_accent))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        // Playlist header
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(truncate_middle(&self.playlist_title, 44))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .on_hover_text(&self.playlist_title);
+                            pill_badge(
+                                ui,
+                                &p,
+                                &format!("{total_entries} {media_plural}"),
+                                true,
+                            );
+                            pill_badge(
+                                ui,
+                                &p,
+                                &format!("{selected_count}/{total_entries} selected"),
+                                false,
+                            );
+                        });
+
+                        if let Some(ref uploader) = self.playlist_uploader {
+                            ui.label(
+                                RichText::new(format!("Channel / uploader: {uploader}"))
+                                    .size(10.5)
+                                    .color(p.muted),
+                            );
+                        }
+
+                        ui.add_space(5.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if link_button(ui, &p, "Select all").clicked() {
+                                self.playlist_selected = (0..total_entries).collect();
+                            }
+                            if link_button(ui, &p, "Deselect all").clicked() {
+                                self.playlist_selected.clear();
+                            }
+                            if link_button(ui, &p, "Clear list").clicked() {
+                                self.clear_playlist_state();
+                            }
+                        });
+
+                        if total_entries > 6 {
+                            ui.add_space(6.0);
+                            styled_text_input(
+                                ui,
+                                &p,
+                                &mut self.playlist_filter,
+                                "Filter playlist items by title…",
+                                false,
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        let filter_lc = self.playlist_filter.trim().to_ascii_lowercase();
+                        let entries_snapshot = self.playlist_entries.clone();
+                        let mut toggle_indices: Vec<(usize, bool)> = Vec::new();
+
+                        ScrollArea::vertical()
+                            .id_salt("playlist_items_scroll")
+                            .max_height(235.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let mut shown = 0usize;
+                                for (idx, entry) in entries_snapshot.iter().enumerate() {
+                                    if !filter_lc.is_empty()
+                                        && !entry.title.to_ascii_lowercase().contains(&filter_lc)
+                                        && !entry
+                                            .uploader
+                                            .as_deref()
+                                            .unwrap_or("")
+                                            .to_ascii_lowercase()
+                                            .contains(&filter_lc)
+                                    {
+                                        continue;
+                                    }
+                                    shown += 1;
+                                    let mut checked = self.playlist_selected.contains(&idx);
+                                    let row_bg = if checked {
+                                        Color32::from_rgba_unmultiplied(
+                                            p.accent.r(),
+                                            p.accent.g(),
+                                            p.accent.b(),
+                                            if p.is_light { 16 } else { 10 },
+                                        )
+                                    } else {
+                                        p.input_bg
+                                    };
+                                    Frame::new()
+                                        .fill(row_bg)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                if ui.checkbox(&mut checked, "").changed() {
+                                                    toggle_indices.push((idx, checked));
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("#{}", entry.index))
+                                                        .font(FontId::monospace(10.5))
+                                                        .color(p.muted),
+                                                );
+                                                let title_resp = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(truncate_middle(
+                                                                &entry.title,
+                                                                46,
+                                                            ))
+                                                            .size(11.5)
+                                                            .color(p.text),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_text(&entry.title);
+                                                if title_resp.clicked() {
+                                                    toggle_indices.push((idx, !checked));
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(&entry.duration_label)
+                                                                .font(FontId::monospace(10.5))
+                                                                .color(p.muted),
+                                                        );
+                                                        colored_badge(
+                                                            ui,
+                                                            &p,
+                                                            media_tag,
+                                                            if is_audio { p.blue } else { p.accent },
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(3.0);
+                                }
+                                if shown == 0 {
+                                    ui.label(
+                                        RichText::new("No playlist items match your filter.")
+                                            .size(11.0)
+                                            .color(p.muted),
+                                    );
+                                }
+                            });
+
+                        for (idx, now_checked) in toggle_indices {
+                            if now_checked {
+                                self.playlist_selected.insert(idx);
+                            } else {
+                                self.playlist_selected.remove(&idx);
+                            }
+                        }
+
+                        ui.add_space(5.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Pipeline: DL max {} · Processing max {} — next file starts downloading while previous processes.",
+                                self.app_settings.max_concurrent,
+                                self.app_settings.max_concurrent_processing
+                            ))
+                            .size(10.0)
+                            .color(p.muted),
+                        );
+
+                        ui.add_space(6.0);
+                        let sel_now = self.playlist_selected.len();
+                        let mut start_inline = false;
+                        let mut queue_inline = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_enabled_ui(sel_now > 0 && !self.playlist_fetching, |ui| {
+                                if primary_button(
+                                    ui,
+                                    &p,
+                                    &format!("Start playlist ({sel_now})"),
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    start_inline = true;
+                                }
+                                if secondary_button(ui, &p, &format!("Add {sel_now} to Queue"))
+                                    .clicked()
+                                {
+                                    queue_inline = true;
+                                }
+                            });
+                            if quiet_button(ui, &p, "Pop-out picker").clicked() {
+                                self.playlist_modal_open = true;
+                            }
+                        });
+                        if start_inline {
+                            let selected = self.selected_playlist_entries();
+                            self.start_playlist_entries(preview, &selected);
+                        } else if queue_inline {
+                            let selected = self.selected_playlist_entries();
+                            self.queue_playlist_entries(preview, &selected);
+                        }
+                    });
+            }
         });
 
         if changed {
@@ -1789,13 +2358,28 @@ impl StudioApp {
 
             ui.add_space(10.0);
 
-            let can_run = preview.errors.is_empty() && !preview.urls.is_empty();
+            let active_playlist = self.has_active_playlist_for_preview(preview);
+            let playlist_sel = self.playlist_selected.len();
+            let can_run = preview.errors.is_empty()
+                && !preview.urls.is_empty()
+                && !self.playlist_fetching
+                && (!active_playlist || playlist_sel > 0);
             let gap = 8.0;
             let total_w = ui.available_width();
             let start_w = ((total_w - gap) * 0.56).max(130.0);
             let queue_w = (total_w - gap - start_w).max(115.0);
 
-            let queue_label = if preview.urls.len() > 1 {
+            let start_label = if self.playlist_fetching {
+                "Fetching playlist…".to_string()
+            } else if active_playlist {
+                format!("Start playlist ({playlist_sel})")
+            } else {
+                "Start download".to_string()
+            };
+
+            let queue_label = if active_playlist {
+                format!("Add {playlist_sel} to Queue")
+            } else if preview.urls.len() > 1 {
                 format!("Add {} to Queue", preview.urls.len())
             } else {
                 "Add to Queue".to_string()
@@ -1804,7 +2388,7 @@ impl StudioApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.add_enabled_ui(can_run, |ui| {
-                    if download_action_button(ui, &p, "Start download", start_w).clicked() {
+                    if download_action_button(ui, &p, &start_label, start_w).clicked() {
                         self.start_download(preview);
                     }
                     if queue_action_button(ui, &p, &queue_label, queue_w).clicked() {
@@ -2121,14 +2705,16 @@ impl StudioApp {
 
     fn render_active_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, dt: f32) {
         let p = self.palette;
-        let all_jobs = self.state.jobs.list_jobs();
+        let all_jobs = self.state.list_jobs();
+        let all_queue = self.state.list_queue();
         let active_jobs: Vec<JobSnapshot> = all_jobs
-            .into_iter()
+            .iter()
             .filter(|j| !j.status.is_terminal())
+            .cloned()
             .collect();
-        let dl_count = self.state.jobs.downloading_count();
-        let pp_count = self.state.jobs.processing_count();
-        let finished_count = self.state.jobs.finished_count();
+        let dl_count = self.state.downloading_count();
+        let pp_count = self.state.processing_count();
+        let finished_count = self.state.finished_count();
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -2148,7 +2734,7 @@ impl StudioApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!active_jobs.is_empty(), |ui| {
                     if compact_danger_button(ui, &p, "Stop All").clicked() {
-                        self.state.jobs.cancel_all();
+                        self.state.cancel_all();
                         self.toast("Stopping all active downloads…");
                     }
                 });
@@ -2200,12 +2786,769 @@ impl StudioApp {
             return;
         }
 
-        self.render_jobs_in_current_view(ui, &active_jobs, dt);
+        // Group active playlist downloads under one unified Playlist card each;
+        // render standalone (non-playlist) active jobs normally.
+        let mut playlist_ids_order: Vec<String> = Vec::new();
+        let mut seen_pids: HashSet<String> = HashSet::new();
+        let mut standalone_active: Vec<JobSnapshot> = Vec::new();
+        for job in &active_jobs {
+            if let Some(ref pid) = job.playlist_id {
+                if seen_pids.insert(pid.clone()) {
+                    playlist_ids_order.push(pid.clone());
+                }
+            } else {
+                standalone_active.push(job.clone());
+            }
+        }
+
+        for pid in &playlist_ids_order {
+            self.render_active_playlist_group(ui, pid, &all_jobs, &all_queue, dt);
+            ui.add_space(12.0);
+        }
+
+        if !standalone_active.is_empty() {
+            self.render_jobs_in_current_view(ui, &standalone_active, dt);
+        }
+    }
+
+    fn render_active_playlist_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        playlist_id: &str,
+        all_jobs: &[JobSnapshot],
+        all_queue: &[QueueItemSummary],
+        dt: f32,
+    ) {
+        let p = self.palette;
+
+        let mut pl_active: Vec<JobSnapshot> = all_jobs
+            .iter()
+            .filter(|j| j.playlist_id.as_deref() == Some(playlist_id) && !j.status.is_terminal())
+            .cloned()
+            .collect();
+        pl_active.sort_by_key(|j| j.playlist_index.unwrap_or(usize::MAX));
+
+        let mut pl_queued: Vec<QueueItemSummary> = all_queue
+            .iter()
+            .filter(|q| q.playlist_id.as_deref() == Some(playlist_id))
+            .cloned()
+            .collect();
+        pl_queued.sort_by_key(|q| q.playlist_index.unwrap_or(usize::MAX));
+
+        let mut pl_terminal: Vec<JobSnapshot> = all_jobs
+            .iter()
+            .filter(|j| j.playlist_id.as_deref() == Some(playlist_id) && j.status.is_terminal())
+            .cloned()
+            .collect();
+        pl_terminal.sort_by_key(|j| j.playlist_index.unwrap_or(usize::MAX));
+
+        let pl_title = pl_active
+            .first()
+            .and_then(|j| j.playlist_title.clone())
+            .or_else(|| pl_queued.first().and_then(|q| q.playlist_title.clone()))
+            .or_else(|| pl_terminal.first().and_then(|j| j.playlist_title.clone()))
+            .unwrap_or_else(|| "Playlist".to_string());
+
+        let pl_dir = pl_active
+            .first()
+            .map(|j| j.directory.clone())
+            .or_else(|| pl_queued.first().map(|q| q.directory.clone()))
+            .or_else(|| pl_terminal.first().map(|j| j.directory.clone()))
+            .unwrap_or_default();
+
+        let pl_format = pl_active
+            .first()
+            .map(|j| j.format_summary.clone())
+            .or_else(|| pl_queued.first().map(|q| q.format_summary.clone()))
+            .unwrap_or_default();
+
+        let declared_total = pl_active
+            .first()
+            .and_then(|j| j.playlist_total)
+            .or_else(|| pl_queued.first().and_then(|q| q.playlist_total))
+            .or_else(|| pl_terminal.first().and_then(|j| j.playlist_total))
+            .unwrap_or(0);
+
+        let dl_cnt = pl_active
+            .iter()
+            .filter(|j| j.status.is_downloading_phase())
+            .count();
+        let pp_cnt = pl_active
+            .iter()
+            .filter(|j| j.status.is_processing_phase())
+            .count();
+        let done_cnt = pl_terminal
+            .iter()
+            .filter(|j| j.status == JobStatus::Finished)
+            .count();
+        let err_cnt = pl_terminal
+            .iter()
+            .filter(|j| j.status == JobStatus::Error)
+            .count();
+        let stop_cnt = pl_terminal
+            .iter()
+            .filter(|j| j.status == JobStatus::Cancelled)
+            .count();
+        let q_cnt = pl_queued.len();
+
+        let known_count = pl_active.len() + pl_queued.len() + pl_terminal.len();
+        let total = known_count.max(declared_total).max(1);
+
+        let mut active_frac_sum = 0.0f32;
+        for job in &pl_active {
+            let (f, _) = self.smooth_progress(job, dt);
+            if job.status.is_processing_phase() {
+                active_frac_sum += 0.95;
+            } else {
+                active_frac_sum += f.clamp(0.0, 1.0);
+            }
+        }
+        let overall_frac = ((done_cnt as f32 + active_frac_sum) / total as f32).clamp(0.0, 1.0);
+        let collapse_key = format!("active:{playlist_id}");
+        let is_collapsed = self.collapsed_playlists.contains(&collapse_key);
+
+        card_frame(ui, &p, p.border_accent, |ui| {
+            // Playlist group header
+            ui.horizontal(|ui| {
+                if chevron_toggle_button(ui, &p, !is_collapsed).clicked() {
+                    if is_collapsed {
+                        self.collapsed_playlists.remove(&collapse_key);
+                    } else {
+                        self.collapsed_playlists.insert(collapse_key.clone());
+                    }
+                }
+                colored_badge(ui, &p, "PLAYLIST", p.accent);
+                ui.label(
+                    RichText::new(truncate_middle(&pl_title, 52))
+                        .size(14.5)
+                        .strong()
+                        .color(p.text),
+                )
+                .on_hover_text(&pl_title);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_danger_button(ui, &p, "Stop Playlist").clicked() {
+                        let (c, q) = self.state.cancel_playlist(playlist_id);
+                        self.toast(format!(
+                            "Stopping playlist ({c} active stopped, {q} queued removed)."
+                        ));
+                    }
+                    if !pl_dir.is_empty() && std::path::Path::new(&pl_dir).is_dir() {
+                        if compact_secondary_button(ui, &p, "Open Folder").clicked() {
+                            let _ = open::that(&pl_dir);
+                        }
+                    }
+                });
+            });
+
+            // Subtitle + live status pills
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                pill_badge(ui, &p, &format!("{done_cnt}/{total} done"), done_cnt == total);
+                if dl_cnt > 0 {
+                    colored_badge(ui, &p, &format!("{dl_cnt} downloading"), p.accent);
+                }
+                if pp_cnt > 0 {
+                    colored_badge(ui, &p, &format!("{pp_cnt} processing"), p.blue);
+                }
+                if q_cnt > 0 {
+                    pill_badge(ui, &p, &format!("{q_cnt} queued"), false);
+                }
+                if err_cnt > 0 {
+                    colored_badge(ui, &p, &format!("{err_cnt} failed"), p.danger);
+                }
+                if stop_cnt > 0 {
+                    colored_badge(ui, &p, &format!("{stop_cnt} stopped"), p.amber);
+                }
+                if !pl_format.is_empty() {
+                    let dir_lbl = if pl_dir.is_empty() {
+                        "Current folder"
+                    } else {
+                        pl_dir.as_str()
+                    };
+                    ui.label(
+                        RichText::new(format!("{pl_format} · {}", truncate_middle(dir_lbl, 42)))
+                            .size(10.5)
+                            .color(p.muted),
+                    );
+                }
+            });
+
+            // Overall playlist progress bar
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Overall playlist progress ({} of {} completed)",
+                        done_cnt, total
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", overall_frac * 100.0))
+                            .font(FontId::monospace(11.5))
+                            .strong()
+                            .color(p.accent),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            let bar_w = ui.available_width();
+            draw_progress_bar(
+                ui,
+                &p,
+                bar_w,
+                8.0,
+                overall_frac,
+                false,
+                true,
+                done_cnt == total,
+                p.accent,
+            );
+
+            if is_collapsed {
+                return;
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // 1. Currently Active (Downloading / Processing / Preparing) items inside this playlist
+            for job in &pl_active {
+                let badge_color = status_color(&p, job.status);
+                let known = job.percent.is_some() && job.progress_known;
+                let (smooth_frac, _) = self.smooth_progress(job, dt);
+                let indeterminate = matches!(
+                    job.status,
+                    JobStatus::Extracting | JobStatus::Postprocessing | JobStatus::Cancelling
+                ) || (job.status == JobStatus::Downloading && !known);
+                let badge_txt = match job.status {
+                    JobStatus::Extracting => "PREPARING",
+                    JobStatus::Downloading => "DOWNLOADING",
+                    JobStatus::Postprocessing => "PROCESSING",
+                    JobStatus::Cancelling => "STOPPING",
+                    _ => "WORKING",
+                };
+                let pct_txt = match job.status {
+                    JobStatus::Downloading if known => {
+                        format!("{:.1}%", job.percent.unwrap_or(0.0))
+                    }
+                    JobStatus::Postprocessing => "FFmpeg…".to_string(),
+                    _ => "Working…".to_string(),
+                };
+                let log_open = self.expanded_logs.contains(&job.job_id);
+
+                Frame::new()
+                    .fill(p.surface_raised)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icons::status_dot(ui, 4.0, badge_color, true);
+                            if let Some(pidx) = job.playlist_index {
+                                ui.label(
+                                    RichText::new(format!("#{pidx}"))
+                                        .font(FontId::monospace(10.5))
+                                        .color(p.muted),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(truncate_middle(&job.title, 56))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .on_hover_text(&job.title);
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                colored_badge(ui, &p, badge_txt, badge_color);
+                                if compact_danger_button(ui, &p, "Stop").clicked() {
+                                    let _ = self.state.cancel_job(&job.job_id);
+                                }
+                                if quiet_button(
+                                    ui,
+                                    &p,
+                                    if log_open { "Hide log" } else { "Log" },
+                                )
+                                .clicked()
+                                {
+                                    if log_open {
+                                        self.expanded_logs.remove(&job.job_id);
+                                    } else {
+                                        self.expanded_logs.insert(job.job_id.clone());
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        let sub_bar_w = ui.available_width();
+                        draw_progress_bar(
+                            ui,
+                            &p,
+                            sub_bar_w,
+                            5.5,
+                            smooth_frac,
+                            indeterminate,
+                            true,
+                            false,
+                            badge_color,
+                        );
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} · {} · ETA {}",
+                                    job.phase_label, job.speed, job.size, job.eta
+                                ))
+                                .size(10.0)
+                                .color(p.muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(pct_txt)
+                                        .font(FontId::monospace(10.5))
+                                        .color(badge_color),
+                                );
+                            });
+                        });
+
+                        if log_open && !job.logs.is_empty() {
+                            ui.add_space(4.0);
+                            Frame::new()
+                                .fill(p.code_bg)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ScrollArea::vertical()
+                                        .id_salt(format!("pl_act_log_{}", job.job_id))
+                                        .max_height(110.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let tail: String = job
+                                                .logs
+                                                .iter()
+                                                .rev()
+                                                .take(30)
+                                                .rev()
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            ui.label(
+                                                RichText::new(tail)
+                                                    .font(FontId::monospace(10.0))
+                                                    .color(p.code_text),
+                                            );
+                                        });
+                                });
+                        }
+                    });
+                ui.add_space(5.0);
+            }
+
+            // 2. Waiting / Queued items belonging to this playlist
+            if !pl_queued.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("Waiting in queue ({})", pl_queued.len()))
+                        .size(10.5)
+                        .strong()
+                        .color(p.muted),
+                );
+                ui.add_space(3.0);
+                for qitem in &pl_queued {
+                    Frame::new()
+                        .fill(p.input_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(pidx) = qitem.playlist_index {
+                                    ui.label(
+                                        RichText::new(format!("#{pidx}"))
+                                            .font(FontId::monospace(10.0))
+                                            .color(p.muted),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(truncate_middle(&qitem.title, 60))
+                                        .size(11.5)
+                                        .color(p.text),
+                                )
+                                .on_hover_text(&qitem.title);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if compact_danger_button(ui, &p, "Remove").clicked() {
+                                        self.state.remove_from_queue(&qitem.id);
+                                    }
+                                    if compact_accent_outline_button(ui, &p, "Start Now").clicked()
+                                    {
+                                        match self.state.start_queued_now(&qitem.id) {
+                                            Ok(_) => self.toast("Started item immediately."),
+                                            Err((_, e)) => self.toast(e),
+                                        }
+                                    }
+                                    pill_badge(ui, &p, "QUEUED", false);
+                                });
+                            });
+                        });
+                    ui.add_space(3.0);
+                }
+            }
+
+            // 3. Already Finished / Failed / Stopped items in this playlist
+            if !pl_terminal.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("Completed / Finished ({})", pl_terminal.len()))
+                        .size(10.5)
+                        .strong()
+                        .color(p.muted),
+                );
+                ui.add_space(3.0);
+                for job in &pl_terminal {
+                    let sc = status_color(&p, job.status);
+                    let st_lbl = match job.status {
+                        JobStatus::Finished => "DONE",
+                        JobStatus::Error => "FAILED",
+                        JobStatus::Cancelled => "STOPPED",
+                        _ => "DONE",
+                    };
+                    Frame::new()
+                        .fill(p.input_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                icons::status_dot(ui, 3.5, sc, true);
+                                if let Some(pidx) = job.playlist_index {
+                                    ui.label(
+                                        RichText::new(format!("#{pidx}"))
+                                            .font(FontId::monospace(10.0))
+                                            .color(p.muted),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(truncate_middle(&job.title, 60))
+                                        .size(11.5)
+                                        .color(p.muted),
+                                )
+                                .on_hover_text(&job.title);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    colored_badge(ui, &p, st_lbl, sc);
+                                    if job.status == JobStatus::Finished {
+                                        if let Some(ref fpath) = job.output_path {
+                                            if std::path::Path::new(fpath).is_file()
+                                                && compact_accent_outline_button(
+                                                    ui,
+                                                    &p,
+                                                    "Open File",
+                                                )
+                                                .clicked()
+                                            {
+                                                let _ = open::that(fpath);
+                                            }
+                                        }
+                                    } else if compact_secondary_button(ui, &p, "Retry").clicked() {
+                                        self.request_resume_or_retry(job);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(3.0);
+                }
+            }
+        });
+    }
+
+    fn render_playlist_picker_modal(&mut self, ctx: &egui::Context) {
+        if !self.playlist_modal_open || self.playlist_entries.is_empty() {
+            return;
+        }
+        let p = self.palette;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("playlist_picker_backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (_, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 10, 19, 185),
+                );
+            });
+
+        let total_entries = self.playlist_entries.len();
+        let selected_count = self.playlist_selected.len();
+        let is_audio = self.settings.download_mode == "audio-only";
+        let media_plural = if is_audio {
+            if total_entries == 1 { "audio" } else { "audios" }
+        } else if total_entries == 1 {
+            "video"
+        } else {
+            "videos"
+        };
+        let media_tag = if is_audio { "AUDIO" } else { "VIDEO" };
+
+        let mut close_modal = false;
+        let mut do_start = false;
+        let mut do_queue = false;
+
+        egui::Window::new("Select Playlist Items")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(640.0)
+            .max_width(680.0)
+            .order(egui::Order::Foreground)
+            .frame(
+                Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.5_f32, p.border_accent))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    colored_badge(ui, &p, "PLAYLIST", p.accent);
+                    ui.label(
+                        RichText::new(truncate_middle(&self.playlist_title, 46))
+                            .size(16.0)
+                            .strong()
+                            .color(p.text),
+                    )
+                    .on_hover_text(&self.playlist_title);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if quiet_button(ui, &p, "Close").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    pill_badge(ui, &p, &format!("{total_entries} {media_plural}"), true);
+                    pill_badge(
+                        ui,
+                        &p,
+                        &format!("{selected_count}/{total_entries} selected"),
+                        false,
+                    );
+                    if let Some(ref uploader) = self.playlist_uploader {
+                        ui.label(
+                            RichText::new(format!("by {uploader}"))
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Uncheck any files you want to exclude. All selected items will download together under one playlist group using your parallel Download & Processing limits.")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if link_button(ui, &p, "Select all").clicked() {
+                        self.playlist_selected = (0..total_entries).collect();
+                    }
+                    if link_button(ui, &p, "Deselect all").clicked() {
+                        self.playlist_selected.clear();
+                    }
+                    if link_button(ui, &p, "Invert selection").clicked() {
+                        let next: HashSet<usize> = (0..total_entries)
+                            .filter(|i| !self.playlist_selected.contains(i))
+                            .collect();
+                        self.playlist_selected = next;
+                    }
+                });
+
+                if total_entries > 6 {
+                    ui.add_space(6.0);
+                    styled_text_input(
+                        ui,
+                        &p,
+                        &mut self.playlist_filter,
+                        "Filter playlist items by title…",
+                        false,
+                    );
+                }
+
+                ui.add_space(8.0);
+                let filter_lc = self.playlist_filter.trim().to_ascii_lowercase();
+                let entries_snapshot = self.playlist_entries.clone();
+                let mut toggle_indices: Vec<(usize, bool)> = Vec::new();
+
+                ScrollArea::vertical()
+                    .id_salt("playlist_modal_scroll")
+                    .max_height(320.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mut shown = 0usize;
+                        for (idx, entry) in entries_snapshot.iter().enumerate() {
+                            if !filter_lc.is_empty()
+                                && !entry.title.to_ascii_lowercase().contains(&filter_lc)
+                                && !entry
+                                    .uploader
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(&filter_lc)
+                            {
+                                continue;
+                            }
+                            shown += 1;
+                            let mut checked = self.playlist_selected.contains(&idx);
+                            let row_bg = if checked {
+                                Color32::from_rgba_unmultiplied(
+                                    p.accent.r(),
+                                    p.accent.g(),
+                                    p.accent.b(),
+                                    if p.is_light { 16 } else { 10 },
+                                )
+                            } else {
+                                p.input_bg
+                            };
+                            Frame::new()
+                                .fill(row_bg)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            toggle_indices.push((idx, checked));
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("#{}", entry.index))
+                                                .font(FontId::monospace(10.5))
+                                                .color(p.muted),
+                                        );
+                                        let title_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(truncate_middle(
+                                                        &entry.title,
+                                                        54,
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(if checked { p.text } else { p.muted }),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_text(&entry.title);
+                                        if title_resp.clicked() {
+                                            toggle_indices.push((idx, !checked));
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(&entry.duration_label)
+                                                        .font(FontId::monospace(10.5))
+                                                        .color(p.muted),
+                                                );
+                                                colored_badge(
+                                                    ui,
+                                                    &p,
+                                                    media_tag,
+                                                    if is_audio { p.blue } else { p.accent },
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(3.0);
+                        }
+                        if shown == 0 {
+                            ui.label(
+                                RichText::new("No playlist items match your filter.")
+                                    .size(11.0)
+                                    .color(p.muted),
+                            );
+                        }
+                    });
+
+                for (idx, now_checked) in toggle_indices {
+                    if now_checked {
+                        self.playlist_selected.insert(idx);
+                    } else {
+                        self.playlist_selected.remove(&idx);
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Pipeline: DL max {} · Processing max {} — next file downloads while the previous one processes.",
+                        self.app_settings.max_concurrent,
+                        self.app_settings.max_concurrent_processing
+                    ))
+                    .size(10.5)
+                    .color(p.muted),
+                );
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let sel = self.playlist_selected.len();
+                    ui.add_enabled_ui(sel > 0, |ui| {
+                        if primary_button(
+                            ui,
+                            &p,
+                            &format!("Start playlist ({sel})"),
+                            None,
+                        )
+                        .clicked()
+                        {
+                            do_start = true;
+                        }
+                        if secondary_button(ui, &p, &format!("Add {sel} to Queue")).clicked() {
+                            do_queue = true;
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if quiet_button(ui, &p, "Cancel").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+            });
+
+        if do_start {
+            self.playlist_modal_open = false;
+            let preview = build_preview(&self.settings, &self.urls_text);
+            let selected = self.selected_playlist_entries();
+            self.start_playlist_entries(&preview, &selected);
+        } else if do_queue {
+            self.playlist_modal_open = false;
+            let preview = build_preview(&self.settings, &self.urls_text);
+            let selected = self.selected_playlist_entries();
+            self.queue_playlist_entries(&preview, &selected);
+        } else if close_modal {
+            self.playlist_modal_open = false;
+        }
     }
 
     fn request_resume_or_retry(&mut self, job: &JobSnapshot) {
         let is_resume = job.status == JobStatus::Cancelled;
-        match self.state.jobs.retry_job(&job.job_id) {
+        match self.state.retry_job(&job.job_id) {
             Ok(new_id) => {
                 self.expanded_logs.insert(new_id);
                 self.toast(if is_resume {
@@ -2232,7 +3575,6 @@ impl StudioApp {
         let p = self.palette;
         let active_title = self
             .state
-            .jobs
             .primary_process()
             .map(|j| j.title)
             .unwrap_or_else(|| "an active download".to_string());
@@ -2320,7 +3662,7 @@ impl StudioApp {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if primary_button(ui, &p, "Download Now (Move Active to Queue)", None).clicked()
                     {
-                        match self.state.jobs.swap_active_to_queue_and_start(&job_id) {
+                        match self.state.swap_active_to_queue_and_start(&job_id) {
                             Ok(new_id) => {
                                 self.expanded_logs.insert(new_id);
                                 self.toast("Moved active download to Queue and started selected download.");
@@ -2333,7 +3675,7 @@ impl StudioApp {
                         close_modal = true;
                     }
                     if secondary_button(ui, &p, "Move to Queue").clicked() {
-                        match self.state.jobs.move_job_to_queue(&job_id) {
+                        match self.state.move_job_to_queue(&job_id) {
                             Ok(()) => self.toast("Moved download to Queue."),
                             Err(e) => self.toast(e),
                         }
@@ -2351,7 +3693,7 @@ impl StudioApp {
     }
 
     fn delete_single_job_files(&mut self, job_id: &str) {
-        match self.state.jobs.delete_job_files(job_id) {
+        match self.state.delete_job_files(job_id) {
             Ok(0) => self.toast("Removed entry (no downloaded or partial files found on disk)."),
             Ok(n) => self.toast(format!("Deleted {n} file(s) from disk.")),
             Err(e) => self.toast(e),
@@ -2362,7 +3704,6 @@ impl StudioApp {
         let p = self.palette;
         let all_finished: Vec<JobSnapshot> = self
             .state
-            .jobs
             .list_jobs()
             .into_iter()
             .filter(|j| j.status.is_terminal())
@@ -2397,7 +3738,7 @@ impl StudioApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!all_finished.is_empty(), |ui| {
                     if secondary_button(ui, &p, "Clear List").clicked() {
-                        self.state.jobs.clear_completed_jobs();
+                        self.state.clear_completed_jobs();
                         self.toast("Cleared finished list (files on disk kept).");
                     }
                 });
@@ -2444,7 +3785,7 @@ impl StudioApp {
                 };
                 ui.add_enabled_ui(has_target_items, |ui| {
                     if compact_danger_button(ui, &p, del_label).clicked() {
-                        let (jobs_rm, files_rm) = self.state.jobs.delete_files_by_status(status_target);
+                        let (jobs_rm, files_rm) = self.state.delete_files_by_status(status_target);
                         self.toast(format!(
                             "Removed {jobs_rm} item(s) and deleted {files_rm} file(s) from disk."
                         ));
@@ -2458,7 +3799,7 @@ impl StudioApp {
                     )
                     .clicked()
                     {
-                        match self.state.jobs.rerun_by_status(JobStatus::Error) {
+                        match self.state.rerun_by_status(JobStatus::Error) {
                             Ok(n) => {
                                 self.toast(format!("Redownloading {n} failed download(s)."));
                                 if self.app_settings.auto_switch_to_active {
@@ -2477,7 +3818,7 @@ impl StudioApp {
                     )
                     .clicked()
                     {
-                        match self.state.jobs.rerun_by_status(JobStatus::Cancelled) {
+                        match self.state.rerun_by_status(JobStatus::Cancelled) {
                             Ok(n) => {
                                 self.toast(format!("Resuming {n} stopped download(s)."));
                                 if self.app_settings.auto_switch_to_active {
@@ -2525,7 +3866,227 @@ impl StudioApp {
             return;
         }
 
-        self.render_jobs_in_current_view(ui, &filtered, 0.016);
+        // Group finished/failed/stopped playlist jobs under one collapsible Playlist card each
+        let mut pl_order: Vec<String> = Vec::new();
+        let mut pl_map: HashMap<String, Vec<JobSnapshot>> = HashMap::new();
+        let mut standalone_finished: Vec<JobSnapshot> = Vec::new();
+
+        for job in filtered {
+            if let Some(ref pid) = job.playlist_id {
+                if !pl_map.contains_key(pid) {
+                    pl_order.push(pid.clone());
+                }
+                pl_map.entry(pid.clone()).or_default().push(job);
+            } else {
+                standalone_finished.push(job);
+            }
+        }
+
+        for pid in pl_order {
+            if let Some(mut items) = pl_map.remove(&pid) {
+                items.sort_by_key(|j| j.playlist_index.unwrap_or(usize::MAX));
+                self.render_finished_playlist_group(ui, &pid, &items);
+                ui.add_space(12.0);
+            }
+        }
+
+        if !standalone_finished.is_empty() {
+            self.render_jobs_in_current_view(ui, &standalone_finished, 0.016);
+        }
+    }
+
+    fn render_finished_playlist_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        playlist_id: &str,
+        items: &[JobSnapshot],
+    ) {
+        let p = self.palette;
+        let pl_title = items
+            .first()
+            .and_then(|j| j.playlist_title.clone())
+            .unwrap_or_else(|| "Playlist".to_string());
+        let pl_dir = items
+            .first()
+            .map(|j| j.directory.clone())
+            .unwrap_or_default();
+        let ok_cnt = items
+            .iter()
+            .filter(|j| j.status == JobStatus::Finished)
+            .count();
+        let err_cnt = items
+            .iter()
+            .filter(|j| j.status == JobStatus::Error)
+            .count();
+        let stop_cnt = items
+            .iter()
+            .filter(|j| j.status == JobStatus::Cancelled)
+            .count();
+
+        let collapse_key = format!("finished:{playlist_id}");
+        let is_collapsed = self.collapsed_playlists.contains(&collapse_key);
+        let border = if err_cnt == 0 && stop_cnt == 0 {
+            p.success.linear_multiply(0.75)
+        } else {
+            p.border_accent
+        };
+
+        card_frame(ui, &p, border, |ui| {
+            ui.horizontal(|ui| {
+                if chevron_toggle_button(ui, &p, !is_collapsed).clicked() {
+                    if is_collapsed {
+                        self.collapsed_playlists.remove(&collapse_key);
+                    } else {
+                        self.collapsed_playlists.insert(collapse_key.clone());
+                    }
+                }
+                colored_badge(ui, &p, "PLAYLIST", p.success);
+                ui.label(
+                    RichText::new(truncate_middle(&pl_title, 48))
+                        .size(14.5)
+                        .strong()
+                        .color(p.text),
+                )
+                .on_hover_text(&pl_title);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_secondary_button(ui, &p, "Clear").clicked() {
+                        let n = self.state.dismiss_playlist_jobs(playlist_id);
+                        self.toast(format!("Cleared {n} finished playlist item(s)."));
+                    }
+                    if compact_danger_button(ui, &p, "Delete Files").clicked() {
+                        let (j, f) = self.state.delete_playlist_files(playlist_id);
+                        self.toast(format!(
+                            "Removed {j} playlist item(s) and deleted {f} file(s) from disk."
+                        ));
+                    }
+                    if err_cnt > 0 && compact_secondary_button(ui, &p, "Retry Failed").clicked() {
+                        match self.state.rerun_playlist(playlist_id, Some(JobStatus::Error)) {
+                            Ok(n) => self.toast(format!("Retrying {n} failed playlist item(s).")),
+                            Err(e) => self.toast(e),
+                        }
+                    }
+                    if stop_cnt > 0
+                        && compact_accent_outline_button(ui, &p, "Resume Stopped").clicked()
+                    {
+                        match self
+                            .state
+                            .rerun_playlist(playlist_id, Some(JobStatus::Cancelled))
+                        {
+                            Ok(n) => self.toast(format!("Resuming {n} stopped playlist item(s).")),
+                            Err(e) => self.toast(e),
+                        }
+                    }
+                    if !pl_dir.is_empty() && std::path::Path::new(&pl_dir).is_dir() {
+                        if compact_secondary_button(ui, &p, "Open Folder").clicked() {
+                            let _ = open::that(&pl_dir);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                pill_badge(ui, &p, &format!("{} items", items.len()), false);
+                if ok_cnt > 0 {
+                    colored_badge(ui, &p, &format!("{ok_cnt} completed"), p.success);
+                }
+                if err_cnt > 0 {
+                    colored_badge(ui, &p, &format!("{err_cnt} failed"), p.danger);
+                }
+                if stop_cnt > 0 {
+                    colored_badge(ui, &p, &format!("{stop_cnt} stopped"), p.amber);
+                }
+                if !pl_dir.is_empty() {
+                    ui.label(
+                        RichText::new(truncate_middle(&pl_dir, 46))
+                            .size(10.5)
+                            .color(p.muted),
+                    );
+                }
+            });
+
+            if is_collapsed {
+                return;
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(5.0);
+
+            for job in items {
+                let sc = status_color(&p, job.status);
+                let st_lbl = match job.status {
+                    JobStatus::Finished => "COMPLETED",
+                    JobStatus::Error => "FAILED",
+                    JobStatus::Cancelled => "STOPPED",
+                    _ => "DONE",
+                };
+                Frame::new()
+                    .fill(p.input_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icons::status_dot(ui, 3.5, sc, true);
+                            if let Some(pidx) = job.playlist_index {
+                                ui.label(
+                                    RichText::new(format!("#{pidx}"))
+                                        .font(FontId::monospace(10.0))
+                                        .color(p.muted),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(truncate_middle(&job.title, 54))
+                                    .size(11.5)
+                                    .color(p.text),
+                            )
+                            .on_hover_text(&job.title);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if quiet_button(ui, &p, "Dismiss").clicked() {
+                                    self.state.dismiss_job(&job.job_id);
+                                }
+                                if compact_danger_button(ui, &p, "Delete").clicked() {
+                                    match self.state.delete_job_files(&job.job_id) {
+                                        Ok(n) => self.toast(format!("Deleted {n} file(s).")),
+                                        Err(e) => self.toast(e),
+                                    }
+                                }
+                                if job.status == JobStatus::Finished {
+                                    if let Some(ref fpath) = job.output_path {
+                                        if std::path::Path::new(fpath).is_file()
+                                            && compact_accent_outline_button(ui, &p, "Open File")
+                                                .clicked()
+                                        {
+                                            let _ = open::that(fpath);
+                                        }
+                                    }
+                                } else {
+                                    let lbl = if job.status == JobStatus::Cancelled {
+                                        "Resume"
+                                    } else {
+                                        "Retry"
+                                    };
+                                    if compact_secondary_button(ui, &p, lbl).clicked() {
+                                        self.request_resume_or_retry(job);
+                                    }
+                                }
+                                colored_badge(ui, &p, st_lbl, sc);
+                                if job.size != "—" {
+                                    ui.label(
+                                        RichText::new(&job.size)
+                                            .font(FontId::monospace(10.0))
+                                            .color(p.muted),
+                                    );
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(3.0);
+            }
+        });
     }
 
     fn render_job_grid_card(&mut self, ui: &mut egui::Ui, job: &JobSnapshot, dt: f32) {
@@ -2597,7 +4158,7 @@ impl StudioApp {
             ui.horizontal_wrapped(|ui| {
                 if running {
                     if compact_danger_button(ui, &p, "Stop").clicked() {
-                        let _ = self.state.jobs.cancel_job(&job.job_id);
+                        let _ = self.state.cancel_job(&job.job_id);
                     }
                 } else {
                     if let Some(ref fpath) = job.output_path {
@@ -2626,7 +4187,7 @@ impl StudioApp {
                         self.delete_single_job_files(&job.job_id);
                     }
                     if quiet_button(ui, &p, "Dismiss").clicked() {
-                        self.state.jobs.dismiss_job(&job.job_id);
+                        self.state.dismiss_job(&job.job_id);
                     }
                 }
             });
@@ -2684,11 +4245,11 @@ impl StudioApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if running {
                             if compact_danger_button(ui, &p, "Stop").clicked() {
-                                let _ = self.state.jobs.cancel_job(&job.job_id);
+                                let _ = self.state.cancel_job(&job.job_id);
                             }
                         } else {
                             if quiet_button(ui, &p, "Dismiss").clicked() {
-                                self.state.jobs.dismiss_job(&job.job_id);
+                                self.state.dismiss_job(&job.job_id);
                             }
                             if compact_danger_button(ui, &p, "Delete File").clicked() {
                                 self.delete_single_job_files(&job.job_id);
@@ -2771,11 +4332,11 @@ impl StudioApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if running {
                     if compact_danger_button(ui, &p, "Stop").clicked() {
-                        let _ = self.state.jobs.cancel_job(&job.job_id);
+                        let _ = self.state.cancel_job(&job.job_id);
                     }
                 } else {
                     if quiet_button(ui, &p, "x").clicked() {
-                        self.state.jobs.dismiss_job(&job.job_id);
+                        self.state.dismiss_job(&job.job_id);
                     }
                     if compact_danger_button(ui, &p, "Del").clicked() {
                         self.delete_single_job_files(&job.job_id);
@@ -2894,11 +4455,11 @@ impl StudioApp {
                     colored_badge(ui, &p, badge_txt, badge_color);
                     if running {
                         if compact_danger_button(ui, &p, "Stop").clicked() {
-                            let _ = self.state.jobs.cancel_job(&job.job_id);
+                            let _ = self.state.cancel_job(&job.job_id);
                         }
                     } else {
                         if quiet_button(ui, &p, "Dismiss").clicked() {
-                            self.state.jobs.dismiss_job(&job.job_id);
+                            self.state.dismiss_job(&job.job_id);
                         }
                         if compact_danger_button(ui, &p, "Delete File").clicked() {
                             self.delete_single_job_files(&job.job_id);
@@ -3056,7 +4617,7 @@ impl StudioApp {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if link_button(ui, &p, "Clear").clicked() {
-                        self.state.jobs.clear_job_logs(&job.job_id);
+                        self.state.clear_job_logs(&job.job_id);
                     }
                     if link_button(ui, &p, "Copy log").clicked() {
                         let text = job.logs.join("\n");
@@ -3102,10 +4663,10 @@ impl StudioApp {
 impl StudioApp {
     fn render_queue_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette;
-        let queue = self.state.jobs.list_queue();
-        let queue_running = self.state.jobs.is_queue_running();
-        let dl_cnt = self.state.jobs.downloading_count();
-        let pp_cnt = self.state.jobs.processing_count();
+        let queue = self.state.list_queue();
+        let queue_running = self.state.is_queue_running();
+        let dl_cnt = self.state.downloading_count();
+        let pp_cnt = self.state.processing_count();
         let max_dl = self.app_settings.max_concurrent;
         let max_pp = self.app_settings.max_concurrent_processing;
         let mut concurrency_changed = false;
@@ -3128,13 +4689,13 @@ impl StudioApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!queue.is_empty(), |ui| {
                     if secondary_button(ui, &p, "Clear Queue").clicked() {
-                        self.state.jobs.clear_queue();
+                        self.state.clear_queue();
                         self.editing_queue_id = None;
                         self.toast("Download queue cleared.");
                     }
                     if secondary_button(ui, &p, "Apply Downloader Settings to All").clicked() {
                         let tpl = self.settings.to_json_map();
-                        match self.state.jobs.apply_settings_to_all_queued(&tpl) {
+                        match self.state.apply_settings_to_all_queued(&tpl) {
                             Ok(n) => self.toast(format!("Updated settings for {n} queued item(s).")),
                             Err(e) => self.toast(e),
                         }
@@ -3142,13 +4703,13 @@ impl StudioApp {
                 });
                 if queue_running {
                     if secondary_button(ui, &p, "Pause Queue").clicked() {
-                        self.state.jobs.pause_queue();
+                        self.state.pause_queue();
                         self.toast("Queue paused. Active downloads will finish.");
                     }
                 } else {
                     ui.add_enabled_ui(!queue.is_empty(), |ui| {
                         if primary_button(ui, &p, "Start Queue", None).clicked() {
-                            self.state.jobs.start_queue();
+                            self.state.start_queue();
                             self.toast("Queue started.");
                         }
                     });
@@ -3228,7 +4789,7 @@ impl StudioApp {
                         self.toast("Enter at least one valid URL to enqueue.");
                     } else {
                         let payload = self.build_current_payload(&temp_preview);
-                        match self.state.jobs.enqueue_per_link(&payload) {
+                        match self.state.enqueue_per_link(&payload) {
                             Ok(ids) => {
                                 self.queue_quick_url.clear();
                                 self.toast(format!("Added {} item(s) to queue.", ids.len()));
@@ -3264,6 +4825,38 @@ impl StudioApp {
             return;
         }
 
+        // Group queued playlist items under one collapsible Playlist card each;
+        // render standalone (non-playlist) queued items normally in the active view mode.
+        let mut q_pl_order: Vec<String> = Vec::new();
+        let mut q_pl_map: HashMap<String, Vec<(usize, QueueItemSummary)>> = HashMap::new();
+        let mut standalone_queue: Vec<QueueItemSummary> = Vec::new();
+
+        for (global_idx, item) in queue.iter().enumerate() {
+            if let Some(ref pid) = item.playlist_id {
+                if !q_pl_map.contains_key(pid) {
+                    q_pl_order.push(pid.clone());
+                }
+                q_pl_map
+                    .entry(pid.clone())
+                    .or_default()
+                    .push((global_idx, item.clone()));
+            } else {
+                standalone_queue.push(item.clone());
+            }
+        }
+
+        let total_queue_len = queue.len();
+        for pid in q_pl_order {
+            if let Some(entries) = q_pl_map.remove(&pid) {
+                self.render_queue_playlist_group(ui, &pid, &entries, total_queue_len);
+                ui.add_space(12.0);
+            }
+        }
+
+        if standalone_queue.is_empty() {
+            return;
+        }
+        let queue = standalone_queue;
         let len = queue.len();
         let mode = self.app_settings.view_mode.clone();
 
@@ -3326,7 +4919,7 @@ impl StudioApp {
                                                 if is_editing {
                                                     self.editing_queue_id = None;
                                                 }
-                                                match self.state.jobs.start_queued_now(&item.id) {
+                                                match self.state.start_queued_now(&item.id) {
                                                     Ok(_) => self.toast("Started queued download."),
                                                     Err((_, e)) => self.toast(e),
                                                 }
@@ -3344,7 +4937,7 @@ impl StudioApp {
                                                 if is_editing {
                                                     self.editing_queue_id = None;
                                                 }
-                                                self.state.jobs.remove_from_queue(&item.id);
+                                                self.state.remove_from_queue(&item.id);
                                             }
                                         });
                                     },
@@ -3391,7 +4984,7 @@ impl StudioApp {
                                 if is_editing {
                                     self.editing_queue_id = None;
                                 }
-                                self.state.jobs.remove_from_queue(&item.id);
+                                self.state.remove_from_queue(&item.id);
                             }
                             if compact_secondary_button(
                                 ui,
@@ -3406,7 +4999,7 @@ impl StudioApp {
                                 if is_editing {
                                     self.editing_queue_id = None;
                                 }
-                                if let Err((_, e)) = self.state.jobs.start_queued_now(&item.id) {
+                                if let Err((_, e)) = self.state.start_queued_now(&item.id) {
                                     self.toast(e);
                                 }
                             }
@@ -3467,16 +5060,16 @@ impl StudioApp {
                                 if is_editing {
                                     self.editing_queue_id = None;
                                 }
-                                self.state.jobs.remove_from_queue(&item.id);
+                                self.state.remove_from_queue(&item.id);
                             }
                             ui.add_enabled_ui(idx + 1 < len, |ui| {
                                 if compact_secondary_button(ui, &p, "Down").clicked() {
-                                    self.state.jobs.move_queue_item(&item.id, 1);
+                                    self.state.move_queue_item(&item.id, 1);
                                 }
                             });
                             ui.add_enabled_ui(idx > 0, |ui| {
                                 if compact_secondary_button(ui, &p, "Up").clicked() {
-                                    self.state.jobs.move_queue_item(&item.id, -1);
+                                    self.state.move_queue_item(&item.id, -1);
                                 }
                             });
                             if compact_secondary_button(
@@ -3492,7 +5085,7 @@ impl StudioApp {
                                 if is_editing {
                                     self.editing_queue_id = None;
                                 }
-                                match self.state.jobs.start_queued_now(&item.id) {
+                                match self.state.start_queued_now(&item.id) {
                                     Ok(_) => self.toast("Started queued download immediately."),
                                     Err((_, e)) => self.toast(e),
                                 }
@@ -3509,6 +5102,152 @@ impl StudioApp {
                 });
             ui.add_space(if mode == "list" { 6.0 } else { 8.0 });
         }
+    }
+
+    fn render_queue_playlist_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        playlist_id: &str,
+        entries: &[(usize, QueueItemSummary)],
+        total_queue_len: usize,
+    ) {
+        let p = self.palette;
+        let pl_title = entries
+            .first()
+            .and_then(|(_, q)| q.playlist_title.clone())
+            .unwrap_or_else(|| "Playlist".to_string());
+        let pl_format = entries
+            .first()
+            .map(|(_, q)| q.format_summary.clone())
+            .unwrap_or_default();
+        let pl_dir = entries
+            .first()
+            .map(|(_, q)| q.directory.clone())
+            .unwrap_or_default();
+
+        let collapse_key = format!("queue:{playlist_id}");
+        let is_collapsed = self.collapsed_playlists.contains(&collapse_key);
+
+        card_frame(ui, &p, p.border_accent, |ui| {
+            ui.horizontal(|ui| {
+                if chevron_toggle_button(ui, &p, !is_collapsed).clicked() {
+                    if is_collapsed {
+                        self.collapsed_playlists.remove(&collapse_key);
+                    } else {
+                        self.collapsed_playlists.insert(collapse_key.clone());
+                    }
+                }
+                colored_badge(ui, &p, "PLAYLIST", p.accent);
+                ui.label(
+                    RichText::new(truncate_middle(&pl_title, 48))
+                        .size(14.5)
+                        .strong()
+                        .color(p.text),
+                )
+                .on_hover_text(&pl_title);
+                pill_badge(ui, &p, &format!("{} queued", entries.len()), true);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_danger_button(ui, &p, "Remove Playlist").clicked() {
+                        let removed = self.state.remove_playlist_from_queue(playlist_id);
+                        self.toast(format!("Removed {removed} queued playlist item(s)."));
+                    }
+                    if compact_accent_outline_button(ui, &p, "Start Playlist").clicked() {
+                        self.state.start_playlist_queue(playlist_id);
+                        self.toast(format!("Started playlist: {pl_title}"));
+                    }
+                });
+            });
+
+            if !pl_format.is_empty() {
+                ui.add_space(3.0);
+                let dir_lbl = if pl_dir.is_empty() {
+                    "Current folder"
+                } else {
+                    pl_dir.as_str()
+                };
+                ui.label(
+                    RichText::new(format!("{pl_format} · {}", truncate_middle(dir_lbl, 56)))
+                        .size(10.5)
+                        .color(p.muted),
+                );
+            }
+
+            if is_collapsed {
+                return;
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(5.0);
+
+            for (global_idx, item) in entries {
+                let is_editing = self.editing_queue_id.as_deref() == Some(item.id.as_str());
+                let row_border = if is_editing { p.border_accent } else { p.border };
+                Frame::new()
+                    .fill(p.input_bg)
+                    .stroke(Stroke::new(1.0_f32, row_border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(9, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let badge_num = item.playlist_index.unwrap_or(*global_idx + 1);
+                            step_badge(ui, &p, &format!("#{badge_num}"));
+                            ui.label(
+                                RichText::new(truncate_middle(&item.title, 54))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .on_hover_text(&item.title);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if compact_danger_button(ui, &p, "Remove").clicked() {
+                                    if is_editing {
+                                        self.editing_queue_id = None;
+                                    }
+                                    self.state.remove_from_queue(&item.id);
+                                }
+                                ui.add_enabled_ui(*global_idx + 1 < total_queue_len, |ui| {
+                                    if quiet_button(ui, &p, "Down").clicked() {
+                                        self.state.move_queue_item(&item.id, 1);
+                                    }
+                                });
+                                ui.add_enabled_ui(*global_idx > 0, |ui| {
+                                    if quiet_button(ui, &p, "Up").clicked() {
+                                        self.state.move_queue_item(&item.id, -1);
+                                    }
+                                });
+                                if compact_secondary_button(
+                                    ui,
+                                    &p,
+                                    if is_editing { "Close" } else { "Edit" },
+                                )
+                                .clicked()
+                                {
+                                    self.begin_edit_queue_item(item);
+                                }
+                                if compact_accent_outline_button(ui, &p, "Start Now").clicked() {
+                                    if is_editing {
+                                        self.editing_queue_id = None;
+                                    }
+                                    match self.state.start_queued_now(&item.id) {
+                                        Ok(_) => self.toast("Started queued item."),
+                                        Err((_, e)) => self.toast(e),
+                                    }
+                                }
+                            });
+                        });
+
+                        if is_editing {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            self.render_queue_item_editor(ui, &item.id);
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+        });
     }
 
     fn render_queue_item_editor(&mut self, ui: &mut egui::Ui, item_id: &str) {
@@ -3796,6 +5535,70 @@ impl StudioApp {
                     self.app_settings = AppSettings::default();
                     settings_changed = true;
                     self.toast("App settings restored to defaults.");
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+
+        // SETTINGS SYNC MODE CARD (Synced vs Separate between Desktop .exe and Chrome/Edge Extension)
+        card_frame(ui, &p, p.border_accent, |ui| {
+            let sync_badge = if self.sync_settings {
+                ("Synced", true)
+            } else {
+                ("Separate", false)
+            };
+            section_heading(
+                ui,
+                &p,
+                Some("00"),
+                "Desktop App & Extension Settings Sync",
+                Some(sync_badge),
+            );
+            ui.label(
+                RichText::new("Choose whether the desktop .exe app and the Chrome/Edge extension share the exact same settings or maintain two independent profiles. Both always save automatically on close.")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if preset_button(
+                    ui,
+                    &p,
+                    "Synced Settings (Same exact settings for App & Extension)",
+                    self.sync_settings,
+                )
+                .clicked()
+                    && !self.sync_settings
+                {
+                    self.sync_settings = true;
+                    self.persist_now();
+                    self.persist_app_settings_now();
+                    if let Err(e) = self.state.set_sync_mode(true) {
+                        self.toast(e);
+                    } else {
+                        self.seen_sync_mode_rev = self.state.snapshot().sync_mode_rev;
+                        self.toast("Settings are now synced between Desktop App and Extension.");
+                    }
+                }
+                if preset_button(
+                    ui,
+                    &p,
+                    "Separate Settings (Independent App vs Extension profiles)",
+                    !self.sync_settings,
+                )
+                .clicked()
+                    && self.sync_settings
+                {
+                    self.sync_settings = false;
+                    self.persist_now();
+                    self.persist_app_settings_now();
+                    if let Err(e) = self.state.set_sync_mode(false) {
+                        self.toast(e);
+                    } else {
+                        self.seen_sync_mode_rev = self.state.snapshot().sync_mode_rev;
+                        self.toast("Desktop App and Extension now use two separate settings profiles.");
+                    }
                 }
             });
         });
@@ -5067,6 +6870,18 @@ fn quiet_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Respo
     )
 }
 
+fn chevron_toggle_button(ui: &mut egui::Ui, p: &ThemePalette, open: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.surface_raised);
+    }
+    let color = if hovered { p.accent } else { p.muted };
+    icons::paint_chevron(ui.painter(), rect.center(), 4.5, color, open);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 fn link_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(label).size(11.0).color(p.blue)).frame(false))
 }
@@ -5368,6 +7183,9 @@ fn audio_quality_label(val: &str) -> &'static str {
 }
 
 fn cookies_label(val: &str) -> &'static str {
+    if val == "extension" {
+        return "Current browser (Extension)";
+    }
     COOKIE_BROWSERS
         .iter()
         .find(|(k, _)| *k == val)

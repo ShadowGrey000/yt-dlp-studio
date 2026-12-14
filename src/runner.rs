@@ -1,5 +1,5 @@
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::model::{build_execution_spec, normalize_directory};
+use crate::model::{
+    build_execution_spec, is_valid_url, is_youtube_url, normalize_directory,
+    validate_playlist_items,
+};
 use crate::tools::{augmented_path, resolve_ytdlp};
 
 #[cfg(windows)]
@@ -22,9 +25,266 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 const MAX_LOGS: usize = 500;
-const MAX_JOBS: usize = 100;
+const MAX_JOBS: usize = 500;
+const MAX_BATCH_ITEMS: usize = 2000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlaylistEntry {
+    pub index: usize,
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    pub duration_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlaylistFetchResult {
+    pub source_url: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<String>,
+    pub is_playlist: bool,
+    pub entries: Vec<PlaylistEntry>,
+}
+
+pub fn format_duration_label(seconds: Option<f64>) -> String {
+    let Some(s) = seconds else {
+        return "—".to_string();
+    };
+    if !s.is_finite() || s < 0.0 {
+        return "—".to_string();
+    }
+    let total = s.round() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    }
+}
+
+fn resolve_entry_url(entry: &Map<String, Value>, source_url: &str) -> Option<String> {
+    if let Some(wu) = entry.get("webpage_url").and_then(|v| v.as_str()) {
+        let trimmed = wu.trim();
+        if is_valid_url(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(u) = entry.get("url").and_then(|v| v.as_str()) {
+        let trimmed = u.trim();
+        if is_valid_url(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    let id = entry
+        .get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| entry.get("url").and_then(|v| v.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?;
+
+    let ie_key = entry
+        .get("ie_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_yt = ie_key.contains("youtube") || is_youtube_url(source_url);
+    if is_yt {
+        let base = if source_url.to_ascii_lowercase().contains("music.youtube.com") {
+            "https://music.youtube.com/watch?v="
+        } else {
+            "https://www.youtube.com/watch?v="
+        };
+        let candidate = format!("{base}{id}");
+        if is_valid_url(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn collect_playlist_entries(
+    node: &Map<String, Value>,
+    source_url: &str,
+    out: &mut Vec<PlaylistEntry>,
+) {
+    if let Some(Value::Array(entries)) = node.get("entries") {
+        for item in entries {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            if obj.get("entries").and_then(|v| v.as_array()).is_some() {
+                collect_playlist_entries(obj, source_url, out);
+                continue;
+            }
+            if out.len() >= MAX_BATCH_ITEMS {
+                break;
+            }
+            let title_raw = obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let duration = obj
+                .get("duration")
+                .and_then(|v| v.as_f64())
+                .filter(|d| d.is_finite() && *d >= 0.0);
+
+            // Skip completely unavailable YouTube deleted/private placeholders
+            let lower_title = title_raw.to_ascii_lowercase();
+            if duration.is_none()
+                && (lower_title == "[deleted video]"
+                    || lower_title == "[private video]"
+                    || lower_title == "[unavailable video]")
+            {
+                continue;
+            }
+
+            let Some(url) = resolve_entry_url(obj, source_url) else {
+                continue;
+            };
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| url.clone());
+            let title = if title_raw.is_empty() {
+                id.clone()
+            } else {
+                title_raw.to_string()
+            };
+            let index = obj
+                .get("playlist_index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .filter(|&n| n > 0)
+                .unwrap_or(out.len() + 1);
+            let uploader = obj
+                .get("uploader")
+                .or_else(|| obj.get("channel"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let thumbnail = obj
+                .get("thumbnail")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    obj.get("thumbnails")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.last())
+                        .and_then(|t| t.get("url"))
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+
+            out.push(PlaylistEntry {
+                index,
+                id,
+                title,
+                url,
+                duration,
+                duration_label: format_duration_label(duration),
+                uploader,
+                thumbnail,
+            });
+        }
+    }
+}
+
+pub fn parse_playlist_json(data: &Value, source_url: &str) -> PlaylistFetchResult {
+    let Some(root) = data.as_object() else {
+        return PlaylistFetchResult {
+            source_url: source_url.to_string(),
+            title: "Playlist".to_string(),
+            uploader: None,
+            is_playlist: false,
+            entries: Vec::new(),
+        };
+    };
+
+    let has_entries = root.get("entries").and_then(|v| v.as_array()).is_some();
+    let title = root
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| if has_entries { "Playlist".to_string() } else { "Media".to_string() });
+    let uploader = root
+        .get("uploader")
+        .or_else(|| root.get("channel"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut entries = Vec::new();
+    if has_entries {
+        collect_playlist_entries(root, source_url, &mut entries);
+    } else if let Some(url) = resolve_entry_url(root, source_url).or_else(|| {
+        if is_valid_url(source_url) {
+            Some(source_url.to_string())
+        } else {
+            None
+        }
+    }) {
+        let duration = root
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .filter(|d| d.is_finite() && *d >= 0.0);
+        let id = root
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| url.clone());
+        let thumbnail = root
+            .get("thumbnail")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        entries.push(PlaylistEntry {
+            index: 1,
+            id,
+            title: title.clone(),
+            url,
+            duration,
+            duration_label: format_duration_label(duration),
+            uploader: uploader.clone(),
+            thumbnail,
+        });
+    }
+
+    PlaylistFetchResult {
+        source_url: source_url.to_string(),
+        title,
+        uploader,
+        is_playlist: has_entries,
+        entries,
+    }
+}
+
+/// Core pipelining scheduler check:
+/// Allows launching a new download whenever a download slot is free (`dl < max_dl`),
+/// processing is not overloaded (`pp <= max_pp`), and total in-flight jobs stay within
+/// the combined pipeline capacity (`dl + pp < max_dl + max_pp`).
+/// Thus when `max_dl = 1, max_pp = 1` and file #1 finishes downloading and enters processing
+/// (`dl = 0, pp = 1`), file #2 immediately starts downloading while file #1 is processing.
+pub fn can_launch_slots(dl: usize, pp: usize, max_dl: usize, max_pp: usize) -> bool {
+    dl < max_dl && pp <= max_pp && (dl + pp) < (max_dl + max_pp)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobStatus {
     Extracting,
@@ -62,7 +322,7 @@ impl JobStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSnapshot {
     pub job_id: String,
     pub title: String,
@@ -70,6 +330,14 @@ pub struct JobSnapshot {
     pub format_summary: String,
     pub directory: String,
     pub output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_total: Option<usize>,
     pub status: JobStatus,
     pub phase_label: String,
     pub percent: Option<f64>,
@@ -88,24 +356,75 @@ pub struct JobSnapshot {
     pub logs: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueItemSummary {
     pub id: String,
     pub title: String,
     pub urls: Vec<String>,
     pub format_summary: String,
     pub directory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_total: Option<usize>,
     pub payload: Map<String, Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueueEntry {
     id: String,
     title: String,
     urls: Vec<String>,
     format_summary: String,
     directory: String,
+    #[serde(default)]
+    playlist_id: Option<String>,
+    #[serde(default)]
+    playlist_title: Option<String>,
+    #[serde(default)]
+    playlist_index: Option<usize>,
+    #[serde(default)]
+    playlist_total: Option<usize>,
     payload: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedJob {
+    job_id: String,
+    title: String,
+    urls: Vec<String>,
+    format_summary: String,
+    directory: String,
+    output_path: Option<String>,
+    #[serde(default)]
+    output_paths: Vec<String>,
+    #[serde(default)]
+    playlist_id: Option<String>,
+    #[serde(default)]
+    playlist_title: Option<String>,
+    #[serde(default)]
+    playlist_index: Option<usize>,
+    #[serde(default)]
+    playlist_total: Option<usize>,
+    payload: Map<String, Value>,
+    status: JobStatus,
+    phase_label: String,
+    percent: Option<f64>,
+    progress_known: bool,
+    size: String,
+    #[serde(default)]
+    logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct PersistedSessionState {
+    queue: Vec<QueueEntry>,
+    jobs: Vec<PersistedJob>,
 }
 
 struct JobRecord {
@@ -116,6 +435,10 @@ struct JobRecord {
     directory: String,
     output_path: Option<String>,
     output_paths: Vec<String>,
+    playlist_id: Option<String>,
+    playlist_title: Option<String>,
+    playlist_index: Option<usize>,
+    playlist_total: Option<usize>,
     payload: Map<String, Value>,
     status: JobStatus,
     phase_label: String,
@@ -139,6 +462,32 @@ struct JobRecord {
     child_pid: Option<u32>,
 }
 
+fn extract_playlist_meta(
+    payload: &Map<String, Value>,
+) -> (Option<String>, Option<String>, Option<usize>, Option<usize>) {
+    let pid = payload
+        .get("playlistId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ptitle = payload
+        .get("playlistTitle")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pidx = payload
+        .get("playlistIndex")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0);
+    let ptotal = payload
+        .get("playlistTotal")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0);
+    (pid, ptitle, pidx, ptotal)
+}
+
 impl JobRecord {
     fn new(
         job_id: String,
@@ -150,6 +499,8 @@ impl JobRecord {
         clip_requested: bool,
         clip_duration_seconds: Option<f64>,
     ) -> Self {
+        let (playlist_id, playlist_title, playlist_index, playlist_total) =
+            extract_playlist_meta(&payload);
         Self {
             job_id,
             title,
@@ -158,6 +509,10 @@ impl JobRecord {
             directory,
             output_path: None,
             output_paths: Vec::new(),
+            playlist_id,
+            playlist_title,
+            playlist_index,
+            playlist_total,
             payload,
             status: JobStatus::Extracting,
             phase_label: "Reading media information…".to_string(),
@@ -202,6 +557,10 @@ impl JobRecord {
             format_summary: self.format_summary.clone(),
             directory: self.directory.clone(),
             output_path: self.output_path.clone(),
+            playlist_id: self.playlist_id.clone(),
+            playlist_title: self.playlist_title.clone(),
+            playlist_index: self.playlist_index,
+            playlist_total: self.playlist_total,
             status: self.status,
             phase_label: self.phase_label.clone(),
             percent: self.percent,
@@ -230,7 +589,16 @@ fn summarize_payload(payload: &Map<String, Value>) -> (String, Vec<String>, Stri
         })
         .unwrap_or_default();
 
-    let title = if urls.is_empty() {
+    let explicit_title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let title = if let Some(t) = explicit_title {
+        t
+    } else if urls.is_empty() {
         "Download".to_string()
     } else if urls.len() == 1 {
         urls[0].clone()
@@ -518,7 +886,7 @@ fn update_job_line(job: &mut JobRecord, line: &str) -> bool {
 
     static PP_RE: OnceLock<Regex> = OnceLock::new();
     let pp_re = PP_RE.get_or_init(|| {
-        Regex::new(r"^\[(Merger|ExtractAudio|VideoRemuxer|VideoConvertor|EmbedSubtitle|EmbedThumbnail|Metadata|Fixup\w*|ModifyChapters)\]").unwrap()
+        Regex::new(r"^\[(Merger|ExtractAudio|VideoRemuxer|VideoConvertor|EmbedSubtitle|EmbedThumbnail|Metadata|Fixup\w*|ModifyChapters|ThumbnailsConvertor|SubtitlesConvertor|SponsorBlock|SplitChapters|MoveFiles|FFmpeg\w*)\]").unwrap()
     });
     if pp_re.is_match(line) && !job.cancel.load(Ordering::SeqCst) {
         job.status = JobStatus::Postprocessing;
@@ -598,34 +966,181 @@ impl JobStore {
     }
 
     fn can_launch_download(&self) -> bool {
-        let dl = self.downloading_count();
-        let pp = self.processing_count();
-        dl < self.max_concurrent
-            && pp < self.max_concurrent_processing
-            && (dl + pp) < (self.max_concurrent + self.max_concurrent_processing)
+        can_launch_slots(
+            self.downloading_count(),
+            self.processing_count(),
+            self.max_concurrent,
+            self.max_concurrent_processing,
+        )
     }
 }
 
 #[derive(Clone)]
 pub struct JobManager {
     root: PathBuf,
+    data_dir: Option<PathBuf>,
     store: Arc<Mutex<JobStore>>,
 }
 
 impl JobManager {
     pub fn new(root: PathBuf) -> Self {
+        Self::new_with_data_dir(root, None)
+    }
+
+    pub fn new_with_data_dir(root: PathBuf, data_dir: Option<PathBuf>) -> Self {
+        let mut store = JobStore {
+            jobs: HashMap::new(),
+            order: VecDeque::new(),
+            active_job_id: None,
+            queue: VecDeque::new(),
+            queue_running: false,
+            auto_start_queue: false,
+            max_concurrent: 2,
+            max_concurrent_processing: 2,
+        };
+
+        if let Some(ref dd) = data_dir {
+            let state_path = dd.join("session-state.json");
+            if let Ok(text) = std::fs::read_to_string(&state_path) {
+                if let Ok(saved) = serde_json::from_str::<PersistedSessionState>(&text) {
+                    for q in saved.queue {
+                        store.queue.push_back(q);
+                    }
+                    for pj in saved.jobs.into_iter().take(MAX_JOBS) {
+                        let restored_status = if pj.status.is_terminal() {
+                            pj.status
+                        } else {
+                            JobStatus::Cancelled
+                        };
+                        let restored_phase = if pj.status.is_terminal() {
+                            pj.phase_label
+                        } else {
+                            "Download interrupted — click Resume to continue".to_string()
+                        };
+                        let mut logs = VecDeque::new();
+                        for line in pj.logs.into_iter().take(MAX_LOGS) {
+                            logs.push_back(line);
+                        }
+                        let cursor = logs.len();
+                        let jid = pj.job_id.clone();
+                        store.order.push_back(jid.clone());
+                        store.jobs.insert(
+                            jid,
+                            JobRecord {
+                                job_id: pj.job_id,
+                                title: pj.title,
+                                urls: pj.urls,
+                                format_summary: pj.format_summary,
+                                directory: pj.directory,
+                                output_path: pj.output_path,
+                                output_paths: pj.output_paths,
+                                playlist_id: pj.playlist_id,
+                                playlist_title: pj.playlist_title,
+                                playlist_index: pj.playlist_index,
+                                playlist_total: pj.playlist_total,
+                                payload: pj.payload,
+                                status: restored_status,
+                                phase_label: restored_phase,
+                                percent: pj.percent,
+                                progress_known: pj.progress_known,
+                                progress_kind: None,
+                                clip_elapsed: None,
+                                clip_duration: None,
+                                stream_key: String::new(),
+                                stream_number: 0,
+                                speed: "—".to_string(),
+                                size: pj.size,
+                                eta: if restored_status == JobStatus::Finished {
+                                    "00:00".to_string()
+                                } else {
+                                    "—".to_string()
+                                },
+                                logs,
+                                cursor,
+                                clip_requested: false,
+                                clip_duration_seconds: None,
+                                ffmpeg_progress: HashMap::new(),
+                                cancel: Arc::new(AtomicBool::new(false)),
+                                requeued: false,
+                                child_pid: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
         Self {
             root,
-            store: Arc::new(Mutex::new(JobStore {
-                jobs: HashMap::new(),
-                order: VecDeque::new(),
-                active_job_id: None,
-                queue: VecDeque::new(),
-                queue_running: false,
-                auto_start_queue: false,
-                max_concurrent: 2,
-                max_concurrent_processing: 2,
-            })),
+            data_dir,
+            store: Arc::new(Mutex::new(store)),
+        }
+    }
+
+    pub fn save_session_state(&self) {
+        let Some(ref dd) = self.data_dir else {
+            return;
+        };
+        let persisted = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let queue: Vec<QueueEntry> = store
+                .queue
+                .iter()
+                .map(|q| {
+                    let mut clean = q.clone();
+                    clean.payload.remove("cookiesTxt");
+                    clean
+                })
+                .collect();
+            let jobs: Vec<PersistedJob> = store
+                .order
+                .iter()
+                .filter_map(|id| store.jobs.get(id))
+                .map(|j| {
+                    let tail_len = j.logs.len().min(80);
+                    let logs: Vec<String> = j
+                        .logs
+                        .iter()
+                        .skip(j.logs.len().saturating_sub(tail_len))
+                        .cloned()
+                        .collect();
+                    let mut clean_payload = j.payload.clone();
+                    clean_payload.remove("cookiesTxt");
+                    PersistedJob {
+                        job_id: j.job_id.clone(),
+                        title: j.title.clone(),
+                        urls: j.urls.clone(),
+                        format_summary: j.format_summary.clone(),
+                        directory: j.directory.clone(),
+                        output_path: j.output_path.clone(),
+                        output_paths: j.output_paths.clone(),
+                        playlist_id: j.playlist_id.clone(),
+                        playlist_title: j.playlist_title.clone(),
+                        playlist_index: j.playlist_index,
+                        playlist_total: j.playlist_total,
+                        payload: clean_payload,
+                        status: j.status,
+                        phase_label: j.phase_label.clone(),
+                        percent: j.percent,
+                        progress_known: j.progress_known,
+                        size: j.size.clone(),
+                        logs,
+                    }
+                })
+                .collect();
+            PersistedSessionState { queue, jobs }
+        };
+
+        let _ = std::fs::create_dir_all(dd);
+        let target = dd.join("session-state.json");
+        let tmp = dd.join("session-state.tmp");
+        if let Ok(json) = serde_json::to_string_pretty(&persisted) {
+            if std::fs::write(&tmp, json).is_ok() {
+                if std::fs::rename(&tmp, &target).is_err() {
+                    let _ = std::fs::remove_file(&target);
+                    let _ = std::fs::rename(&tmp, &target);
+                }
+            }
         }
     }
 
@@ -775,39 +1290,142 @@ impl JobManager {
                 urls: q.urls.clone(),
                 format_summary: q.format_summary.clone(),
                 directory: q.directory.clone(),
+                playlist_id: q.playlist_id.clone(),
+                playlist_title: q.playlist_title.clone(),
+                playlist_index: q.playlist_index,
+                playlist_total: q.playlist_total,
                 payload: q.payload.clone(),
             })
             .collect()
     }
 
-    /// Enqueues each URL in `payload["urls"]` as its own individual queue entry (one-by-one!).
-    /// Always holds newly added items in the Queue until the user explicitly clicks Start Queue.
-    pub fn enqueue_per_link(&self, payload: &Map<String, Value>) -> Result<Vec<String>, String> {
-        let _ = build_execution_spec(payload)?;
-        let urls: Vec<String> = payload
-            .get("urls")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+    /// Expands either `payload["items"]` (`[{ url, title?, index? }]`) or `payload["urls"]` (`[url]`)
+    /// into validated per-item payloads. When expanding playlist items (`items` present or
+    /// `expandedPlaylist == true`), forces `playlistMode = "no-playlist"` and clears `playlistItems`
+    /// on every single-item payload, and assigns a shared `playlistId` + `playlistTitle` +
+    /// `playlistTotal` so all items remain grouped together under one playlist across tabs.
+    fn expand_batch_payloads(payload: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, String> {
+        let expanded_playlist = payload
+            .get("expandedPlaylist")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || payload.get("items").and_then(|v| v.as_array()).is_some();
 
-        if urls.is_empty() {
-            return Err("Enter at least one HTTP or HTTPS link.".to_string());
+        let mut pairs: Vec<(String, Option<String>, Option<usize>)> = Vec::new();
+
+        if let Some(Value::Array(items)) = payload.get("items") {
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    return Err("Invalid playlist item entry.".to_string());
+                };
+                let url = obj
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Playlist item is missing a valid URL.".to_string())?;
+                let title = obj
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let idx = obj
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .filter(|&n| n > 0);
+                pairs.push((url.to_string(), title, idx));
+            }
+        } else {
+            let urls: Vec<String> = payload
+                .get("urls")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for u in urls {
+                pairs.push((u, None, None));
+            }
         }
 
-        let mut created_ids = Vec::with_capacity(urls.len());
+        if pairs.is_empty() {
+            return Err("Enter at least one HTTP or HTTPS link.".to_string());
+        }
+        if pairs.len() > MAX_BATCH_ITEMS {
+            return Err(format!(
+                "Use at most {MAX_BATCH_ITEMS} items per batch."
+            ));
+        }
+
+        let total_items = pairs.len();
+        let mut base = payload.clone();
+        base.remove("items");
+        base.remove("expandedPlaylist");
+        if expanded_playlist {
+            base.insert(
+                "playlistMode".to_string(),
+                Value::String("no-playlist".to_string()),
+            );
+            base.insert("playlistItems".to_string(), Value::String(String::new()));
+            let existing_pid = base
+                .get("playlistId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let pid = existing_pid.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            base.insert("playlistId".to_string(), Value::String(pid));
+
+            let existing_ptitle = base
+                .get("playlistTitle")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "Playlist".to_string());
+            base.insert("playlistTitle".to_string(), Value::String(existing_ptitle));
+            base.insert(
+                "playlistTotal".to_string(),
+                Value::Number(serde_json::Number::from(total_items as u64)),
+            );
+        }
+
+        let mut singles = Vec::with_capacity(pairs.len());
+        for (pos, (url, maybe_title, maybe_idx)) in pairs.into_iter().enumerate() {
+            let mut single = base.clone();
+            single.insert("urls".to_string(), Value::Array(vec![Value::String(url)]));
+            if let Some(t) = maybe_title {
+                single.insert("title".to_string(), Value::String(t));
+            }
+            if expanded_playlist {
+                let item_idx = maybe_idx.unwrap_or(pos + 1);
+                single.insert(
+                    "playlistIndex".to_string(),
+                    Value::Number(serde_json::Number::from(item_idx as u64)),
+                );
+            }
+            let _ = build_execution_spec(&single)?;
+            singles.push(single);
+        }
+
+        Ok(singles)
+    }
+
+    /// Enqueues each item/URL in `payload` as its own individual queue entry (one-by-one!).
+    /// Always holds newly added items in the Queue until the user explicitly clicks Start Queue.
+    pub fn enqueue_per_link(&self, payload: &Map<String, Value>) -> Result<Vec<String>, String> {
+        let singles = Self::expand_batch_payloads(payload)?;
+        let mut created_ids = Vec::with_capacity(singles.len());
         {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            for single_url in urls {
-                let mut single_payload = payload.clone();
-                single_payload.insert(
-                    "urls".to_string(),
-                    Value::Array(vec![Value::String(single_url)]),
-                );
+            for single_payload in singles {
                 let (title, u_vec, format_summary, directory) = summarize_payload(&single_payload);
+                let (playlist_id, playlist_title, playlist_index, playlist_total) =
+                    extract_playlist_meta(&single_payload);
                 let id = uuid::Uuid::new_v4().to_string();
                 store.queue.push_back(QueueEntry {
                     id: id.clone(),
@@ -815,13 +1433,240 @@ impl JobManager {
                     urls: u_vec,
                     format_summary,
                     directory,
+                    playlist_id,
+                    playlist_title,
+                    playlist_index,
+                    playlist_total,
                     payload: single_payload,
                 });
                 created_ids.push(id);
             }
         }
 
+        self.save_session_state();
         Ok(created_ids)
+    }
+
+    /// Starts as many items from `payload` as download/processing limits currently permit,
+    /// queues all remaining items in exact order, and starts the queue scheduler so the
+    /// next file starts downloading immediately when the previous file enters processing.
+    pub fn start_batch(
+        &self,
+        payload: &Map<String, Value>,
+    ) -> Result<(Vec<String>, usize), (u16, String)> {
+        let singles = Self::expand_batch_payloads(payload).map_err(|e| (400, e))?;
+
+        let mut started_ids = Vec::new();
+        let mut remaining_to_queue = Vec::new();
+        let mut first_err: Option<(u16, String)> = None;
+        let mut hit_limit = false;
+
+        for single in singles {
+            if hit_limit {
+                remaining_to_queue.push(single);
+                continue;
+            }
+            match self.start_job_internal(&single, false) {
+                Ok(id) => started_ids.push(id),
+                Err((409, _)) => {
+                    hit_limit = true;
+                    remaining_to_queue.push(single);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        let queued = remaining_to_queue.len();
+        if !remaining_to_queue.is_empty() {
+            {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                for single_payload in remaining_to_queue {
+                    let (title, u_vec, format_summary, directory) =
+                        summarize_payload(&single_payload);
+                    let (playlist_id, playlist_title, playlist_index, playlist_total) =
+                        extract_playlist_meta(&single_payload);
+                    let id = uuid::Uuid::new_v4().to_string();
+                    store.queue.push_back(QueueEntry {
+                        id,
+                        title,
+                        urls: u_vec,
+                        format_summary,
+                        directory,
+                        playlist_id,
+                        playlist_title,
+                        playlist_index,
+                        playlist_total,
+                        payload: single_payload,
+                    });
+                }
+                store.queue_running = true;
+            }
+            self.save_session_state();
+            self.process_queue();
+        }
+
+        if started_ids.is_empty() && queued == 0 {
+            Err(first_err.unwrap_or_else(|| (400, "Could not start download.".to_string())))
+        } else {
+            Ok((started_ids, queued))
+        }
+    }
+
+    /// Fetches all video/audio items in a playlist using `yt-dlp --flat-playlist --dump-single-json`
+    /// without downloading any media files.
+    pub fn fetch_playlist(
+        &self,
+        payload: &Map<String, Value>,
+    ) -> Result<PlaylistFetchResult, (u16, String)> {
+        let raw_url = payload
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                payload
+                    .get("urls")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| (400, "Enter a valid playlist URL.".to_string()))?;
+
+        if !is_valid_url(&raw_url) {
+            return Err((400, "Use a complete HTTP or HTTPS playlist link.".to_string()));
+        }
+
+        let exec_mode = payload
+            .get("execMode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| *s == "python" || *s == "yt-dlp")
+            .unwrap_or("yt-dlp");
+
+        let ytdlp = resolve_ytdlp(&self.root, exec_mode).map_err(|e| (400, e))?;
+
+        let raw_items = payload
+            .get("playlistItems")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let validated_items = if !raw_items.is_empty() {
+            validate_playlist_items(raw_items).map_err(|e| (400, e))?
+        } else {
+            String::new()
+        };
+
+        let cookies_txt: Option<String> = match payload.get("cookiesTxt") {
+            Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 393_216 => {
+                Some(s.trim().to_string())
+            }
+            _ => None,
+        };
+        let cookies_browser = payload
+            .get("cookiesBrowser")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .unwrap_or("none");
+        let youtube_support = payload
+            .get("youtubeSupport")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let fetch_id = uuid::Uuid::new_v4().to_string();
+        let cookie_file: Option<PathBuf> = cookies_txt.as_ref().and_then(|txt| {
+            let p = std::env::temp_dir().join(format!("ytdlp-studio-pl-cookies-{fetch_id}.txt"));
+            std::fs::write(&p, txt).ok().map(|()| p)
+        });
+
+        let mut args: Vec<String> = vec![
+            "--ignore-config".into(),
+            "--no-warnings".into(),
+            "--flat-playlist".into(),
+            "--yes-playlist".into(),
+            "--dump-single-json".into(),
+        ];
+
+        if !validated_items.is_empty() {
+            args.push("--playlist-items".into());
+            args.push(validated_items);
+        }
+
+        if let Some(ref cf) = cookie_file {
+            args.push("--cookies".into());
+            args.push(cf.to_string_lossy().into_owned());
+        } else if matches!(
+            cookies_browser,
+            "chrome" | "edge" | "firefox" | "brave"
+        ) {
+            args.push("--cookies-from-browser".into());
+            args.push(cookies_browser.to_string());
+        }
+
+        if youtube_support && is_youtube_url(&raw_url) {
+            args.push("--remote-components".into());
+            args.push("ejs:github".into());
+        }
+
+        args.push("--".into());
+        args.push(raw_url.clone());
+
+        let mut cmd = Command::new(&ytdlp.program);
+        cmd.args(&ytdlp.prefix_args)
+            .args(&args)
+            .env("PATH", augmented_path(&self.root))
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let output = cmd.output();
+        if let Some(ref cf) = cookie_file {
+            let _ = std::fs::remove_file(cf);
+        }
+
+        let output = output.map_err(|e| (500, format!("Failed to run yt-dlp: {e}")))?;
+
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let stderr_str = String::from_utf8_lossy(&output.stderr);
+
+        if !output.status.success() {
+            let err_line = stderr_str
+                .lines()
+                .rev()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+                .unwrap_or("Could not fetch playlist information.");
+            return Err((400, err_line.to_string()));
+        }
+
+        let parsed: Value = serde_json::from_str(stdout_str.trim()).map_err(|e| {
+            (
+                500,
+                format!("Could not parse playlist data from yt-dlp: {e}"),
+            )
+        })?;
+
+        let result = parse_playlist_json(&parsed, &raw_url);
+        if result.entries.is_empty() {
+            return Err((
+                404,
+                "No downloadable videos or audios were found in this playlist.".to_string(),
+            ));
+        }
+
+        Ok(result)
     }
 
     /// Backwards-compatible single-entry enqueue helper (splits per-link if multiple URLs).
@@ -837,20 +1682,42 @@ impl JobManager {
         new_payload: &Map<String, Value>,
     ) -> Result<(), String> {
         let _ = build_execution_spec(new_payload)?;
-        let (title, urls, format_summary, directory) = summarize_payload(new_payload);
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = store.queue.iter_mut().find(|q| q.id == id) else {
             return Err("Queued item no longer exists.".to_string());
         };
+        let mut merged = new_payload.clone();
+        let (_, new_urls, _, _) = summarize_payload(&merged);
+        if !merged.contains_key("title") && new_urls == entry.urls {
+            if let Some(existing_title) = entry.payload.get("title").cloned() {
+                merged.insert("title".to_string(), existing_title);
+            }
+        }
+        for key in ["playlistId", "playlistTitle", "playlistIndex", "playlistTotal"] {
+            if !merged.contains_key(key) {
+                if let Some(existing) = entry.payload.get(key).cloned() {
+                    merged.insert(key.to_string(), existing);
+                }
+            }
+        }
+        let (title, urls, format_summary, directory) = summarize_payload(&merged);
+        let (playlist_id, playlist_title, playlist_index, playlist_total) =
+            extract_playlist_meta(&merged);
         entry.title = title;
         entry.urls = urls;
         entry.format_summary = format_summary;
         entry.directory = directory;
-        entry.payload = new_payload.clone();
+        entry.playlist_id = playlist_id;
+        entry.playlist_title = playlist_title;
+        entry.playlist_index = playlist_index;
+        entry.playlist_total = playlist_total;
+        entry.payload = merged;
+        drop(store);
+        self.save_session_state();
         Ok(())
     }
 
-    /// Apply a template of settings (preserving each queued item's own URLs) to all queued items.
+    /// Apply a template of settings (preserving each queued item's own URLs, title & playlist group) to all queued items.
     pub fn apply_settings_to_all_queued(
         &self,
         settings_template: &Map<String, Value>,
@@ -863,44 +1730,80 @@ impl JobManager {
                 "urls".to_string(),
                 Value::Array(entry.urls.iter().cloned().map(Value::String).collect()),
             );
+            if !merged.contains_key("title") {
+                if let Some(existing_title) = entry.payload.get("title").cloned() {
+                    merged.insert("title".to_string(), existing_title);
+                }
+            }
+            for key in ["playlistId", "playlistTitle", "playlistIndex", "playlistTotal"] {
+                if !merged.contains_key(key) {
+                    if let Some(existing) = entry.payload.get(key).cloned() {
+                        merged.insert(key.to_string(), existing);
+                    }
+                }
+            }
+            if entry.playlist_id.is_some() {
+                merged.insert(
+                    "playlistMode".to_string(),
+                    Value::String("no-playlist".to_string()),
+                );
+                merged.insert("playlistItems".to_string(), Value::String(String::new()));
+            }
             // Validate before applying
             build_execution_spec(&merged)?;
             let (title, urls, format_summary, directory) = summarize_payload(&merged);
+            let (playlist_id, playlist_title, playlist_index, playlist_total) =
+                extract_playlist_meta(&merged);
             entry.title = title;
             entry.urls = urls;
             entry.format_summary = format_summary;
             entry.directory = directory;
+            entry.playlist_id = playlist_id;
+            entry.playlist_title = playlist_title;
+            entry.playlist_index = playlist_index;
+            entry.playlist_total = playlist_total;
             entry.payload = merged;
             updated += 1;
         }
+        drop(store);
+        self.save_session_state();
         Ok(updated)
     }
 
     pub fn remove_from_queue(&self, id: &str) {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.queue.retain(|q| q.id != id);
-        if store.queue.is_empty() {
-            store.queue_running = false;
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.queue.retain(|q| q.id != id);
+            if store.queue.is_empty() {
+                store.queue_running = false;
+            }
         }
+        self.save_session_state();
     }
 
     pub fn move_queue_item(&self, id: &str, delta: isize) {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pos) = store.queue.iter().position(|q| q.id == id) else {
-            return;
-        };
-        let target = pos as isize + delta;
-        if target < 0 || target as usize >= store.queue.len() {
-            return;
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = store.queue.iter().position(|q| q.id == id) else {
+                return;
+            };
+            let target = pos as isize + delta;
+            if target < 0 || target as usize >= store.queue.len() {
+                return;
+            }
+            let item = store.queue.remove(pos).unwrap();
+            store.queue.insert(target as usize, item);
         }
-        let item = store.queue.remove(pos).unwrap();
-        store.queue.insert(target as usize, item);
+        self.save_session_state();
     }
 
     pub fn clear_queue(&self) {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.queue.clear();
-        store.queue_running = false;
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.queue.clear();
+            store.queue_running = false;
+        }
+        self.save_session_state();
     }
 
     pub fn start_queued_now(&self, id: &str) -> Result<String, (u16, String)> {
@@ -1043,13 +1946,21 @@ impl JobManager {
             // Use yt-dlp --print-to-file (always UTF-8!) to capture exact lossless Unicode filenames
             let track_file = std::env::temp_dir().join(format!("ytdlp-studio-files-{jid}.txt"));
             let _ = std::fs::remove_file(&track_file);
+
+            // If the browser extension supplied Netscape cookies.txt, write to a temporary file
+            // and clean it up immediately after yt-dlp exits (works even while Chrome is open!).
+            let cookie_file: Option<PathBuf> = spec.cookies_txt.as_ref().and_then(|txt| {
+                let p = std::env::temp_dir().join(format!("ytdlp-studio-cookies-{jid}.txt"));
+                std::fs::write(&p, txt).ok().map(|()| p)
+            });
+
             let mut run_args = spec.args.clone();
             let insert_pos = run_args
                 .iter()
                 .position(|a| a == "--")
                 .unwrap_or(run_args.len());
             let track_str = track_file.to_string_lossy().into_owned();
-            let extra = [
+            let mut extra = vec![
                 "--print-to-file".to_string(),
                 "pre_process:%(filename)s".to_string(),
                 track_str.clone(),
@@ -1057,6 +1968,10 @@ impl JobManager {
                 "after_move:%(filepath)s".to_string(),
                 track_str,
             ];
+            if let Some(ref cf) = cookie_file {
+                extra.push("--cookies".to_string());
+                extra.push(cf.to_string_lossy().into_owned());
+            }
             run_args.splice(insert_pos..insert_pos, extra);
 
             let mut cmd = Command::new(&ytdlp.program);
@@ -1077,6 +1992,9 @@ impl JobManager {
 
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(&track_file);
+                if let Some(ref cf) = cookie_file {
+                    let _ = std::fs::remove_file(cf);
+                }
                 let mut store = store_ref.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(j) = store.jobs.get_mut(&jid) {
                     j.status = JobStatus::Cancelled;
@@ -1091,6 +2009,9 @@ impl JobManager {
                 Ok(c) => c,
                 Err(err) => {
                     let _ = std::fs::remove_file(&track_file);
+                    if let Some(ref cf) = cookie_file {
+                        let _ = std::fs::remove_file(cf);
+                    }
                     let msg = format!("Failed to start yt-dlp: {err}");
                     let mut store = store_ref.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(j) = store.jobs.get_mut(&jid) {
@@ -1200,6 +2121,9 @@ impl JobManager {
                 }
             }
             let _ = std::fs::remove_file(&track_file);
+            if let Some(ref cf) = cookie_file {
+                let _ = std::fs::remove_file(cf);
+            }
 
             // Also capture any newly created/modified temp files in effective_dir during this job
             if let Ok(entries) = std::fs::read_dir(&effective_dir) {
@@ -1282,6 +2206,7 @@ impl JobManager {
                 }
             }
 
+            mgr.save_session_state();
             mgr.process_queue();
         });
 
@@ -1347,6 +2272,10 @@ impl JobManager {
                         urls: active_job.urls.clone(),
                         format_summary: active_job.format_summary.clone(),
                         directory: active_job.directory.clone(),
+                        playlist_id: active_job.playlist_id.clone(),
+                        playlist_title: active_job.playlist_title.clone(),
+                        playlist_index: active_job.playlist_index,
+                        playlist_total: active_job.playlist_total,
                         payload: active_job.payload.clone(),
                     };
                     store.queue.push_front(entry);
@@ -1366,29 +2295,35 @@ impl JobManager {
     }
 
     pub fn dismiss_job(&self, job_id: &str) {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        if store
-            .jobs
-            .get(job_id)
-            .is_some_and(|j| j.status.is_terminal())
         {
-            store.jobs.remove(job_id);
-            store.order.retain(|id| id != job_id);
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if store
+                .jobs
+                .get(job_id)
+                .is_some_and(|j| j.status.is_terminal())
+            {
+                store.jobs.remove(job_id);
+                store.order.retain(|id| id != job_id);
+            }
         }
+        self.save_session_state();
     }
 
     pub fn clear_completed_jobs(&self) {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let to_remove: Vec<String> = store
-            .jobs
-            .iter()
-            .filter(|(_, j)| j.status.is_terminal())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in to_remove {
-            store.jobs.remove(&id);
-            store.order.retain(|x| x != &id);
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let to_remove: Vec<String> = store
+                .jobs
+                .iter()
+                .filter(|(_, j)| j.status.is_terminal())
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in to_remove {
+                store.jobs.remove(&id);
+                store.order.retain(|x| x != &id);
+            }
         }
+        self.save_session_state();
     }
 
     fn remove_file_with_retry(path: &Path) -> bool {
@@ -1509,7 +2444,9 @@ impl JobManager {
             store.order.retain(|x| x != job_id);
             (paths, dir)
         };
-        Ok(Self::remove_disk_files_for_paths(&paths, &dir, &self.root))
+        let deleted = Self::remove_disk_files_for_paths(&paths, &dir, &self.root);
+        self.save_session_state();
+        Ok(deleted)
     }
 
     /// Delete disk files for all terminal jobs matching `status_filter` (or all terminal jobs if None).
@@ -1539,6 +2476,7 @@ impl JobManager {
         for (_, paths, dir) in targets {
             deleted_files += Self::remove_disk_files_for_paths(&paths, &dir, &self.root);
         }
+        self.save_session_state();
         (removed_jobs, deleted_files)
     }
 
@@ -1624,5 +2562,176 @@ impl JobManager {
         for pid in pids {
             kill_process_tree(pid);
         }
+    }
+
+    /// Cancels all active jobs and removes all queued entries belonging to `playlist_id`.
+    pub fn cancel_playlist(&self, playlist_id: &str) -> (usize, usize) {
+        let (pids, cancelled_active, removed_queued) = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let before_q = store.queue.len();
+            store
+                .queue
+                .retain(|q| q.playlist_id.as_deref() != Some(playlist_id));
+            let removed_queued = before_q.saturating_sub(store.queue.len());
+            if store.queue.is_empty() {
+                store.queue_running = false;
+            }
+
+            let mut pids = Vec::new();
+            let mut cancelled = 0usize;
+            for job in store.jobs.values_mut() {
+                if job.playlist_id.as_deref() == Some(playlist_id) && !job.status.is_terminal() {
+                    job.cancel.store(true, Ordering::SeqCst);
+                    job.status = JobStatus::Cancelling;
+                    job.phase_label = "Stopping playlist…".to_string();
+                    cancelled += 1;
+                    if let Some(pid) = job.child_pid {
+                        pids.push(pid);
+                    }
+                }
+            }
+            (pids, cancelled, removed_queued)
+        };
+        for pid in pids {
+            thread::spawn(move || kill_process_tree(pid));
+        }
+        self.save_session_state();
+        (cancelled_active, removed_queued)
+    }
+
+    /// Removes all queued entries belonging to `playlist_id`.
+    pub fn remove_playlist_from_queue(&self, playlist_id: &str) -> usize {
+        let removed = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let before = store.queue.len();
+            store
+                .queue
+                .retain(|q| q.playlist_id.as_deref() != Some(playlist_id));
+            if store.queue.is_empty() {
+                store.queue_running = false;
+            }
+            before.saturating_sub(store.queue.len())
+        };
+        self.save_session_state();
+        removed
+    }
+
+    /// Moves all queued entries for `playlist_id` to the front of the queue (preserving their order)
+    /// and starts the queue scheduler.
+    pub fn start_playlist_queue(&self, playlist_id: &str) {
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut matching = VecDeque::new();
+            let mut others = VecDeque::new();
+            while let Some(entry) = store.queue.pop_front() {
+                if entry.playlist_id.as_deref() == Some(playlist_id) {
+                    matching.push_back(entry);
+                } else {
+                    others.push_back(entry);
+                }
+            }
+            matching.append(&mut others);
+            store.queue = matching;
+            if !store.queue.is_empty() {
+                store.queue_running = true;
+            }
+        }
+        self.save_session_state();
+        self.process_queue();
+    }
+
+    /// Dismisses all terminal jobs belonging to `playlist_id`.
+    pub fn dismiss_playlist_jobs(&self, playlist_id: &str) -> usize {
+        let removed = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = store
+                .jobs
+                .iter()
+                .filter(|(_, j)| {
+                    j.playlist_id.as_deref() == Some(playlist_id) && j.status.is_terminal()
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let count = ids.len();
+            for id in ids {
+                store.jobs.remove(&id);
+                store.order.retain(|x| x != &id);
+            }
+            count
+        };
+        self.save_session_state();
+        removed
+    }
+
+    /// Deletes disk files and removes all terminal jobs belonging to `playlist_id`.
+    pub fn delete_playlist_files(&self, playlist_id: &str) -> (usize, usize) {
+        let targets: Vec<(String, Vec<String>, String)> = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = store
+                .jobs
+                .iter()
+                .filter(|(_, j)| {
+                    j.playlist_id.as_deref() == Some(playlist_id) && j.status.is_terminal()
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut out = Vec::new();
+            for id in ids {
+                if let Some(j) = store.jobs.remove(&id) {
+                    store.order.retain(|x| x != &id);
+                    out.push((id, j.output_paths, j.directory));
+                }
+            }
+            out
+        };
+        let removed_jobs = targets.len();
+        let mut deleted_files = 0usize;
+        for (_, paths, dir) in targets {
+            deleted_files += Self::remove_disk_files_for_paths(&paths, &dir, &self.root);
+        }
+        self.save_session_state();
+        (removed_jobs, deleted_files)
+    }
+
+    /// Re-runs stopped or failed jobs belonging to `playlist_id`, preserving playlist grouping.
+    pub fn rerun_playlist(
+        &self,
+        playlist_id: &str,
+        target_status: Option<JobStatus>,
+    ) -> Result<usize, String> {
+        let payloads: Vec<Map<String, Value>> = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let matching_ids: Vec<String> = store
+                .order
+                .iter()
+                .filter(|id| {
+                    store.jobs.get(*id).is_some_and(|j| {
+                        j.playlist_id.as_deref() == Some(playlist_id)
+                            && match target_status {
+                                Some(st) => j.status == st,
+                                None => matches!(j.status, JobStatus::Cancelled | JobStatus::Error),
+                            }
+                    })
+                })
+                .cloned()
+                .collect();
+            let mut list = Vec::new();
+            for id in matching_ids {
+                if let Some(j) = store.jobs.remove(&id) {
+                    store.order.retain(|x| x != &id);
+                    list.push(j.payload);
+                }
+            }
+            list
+        };
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+        let count = payloads.len();
+        for payload in payloads {
+            let _ = self.enqueue_per_link(&payload);
+        }
+        self.start_queue();
+        Ok(count)
     }
 }

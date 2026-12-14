@@ -1,6 +1,6 @@
 [package]
 name = "yt-dlp-studio"
-version = "4.0.0"
+version = "4.1.0"
 edition = "2021"
 description = "Native Rust desktop UI, local authenticated helper, and Chrome/Edge Native Messaging host for yt-dlp"
 license = "MIT"

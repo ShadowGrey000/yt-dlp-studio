@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAthRYbpkhI5nHJ+IOEAfl66AG2tZZeoI9itrDNyvSRpOTXzt09e7bX4GyVdxcXI49bYwr08vDfOLNnkqa4PyrrDvLKB0azlVZPkE9zzF2KBfTux1+kXrrcAzNdUAif/9ldwh+EeQTrwitQygnVvgBZsHhugFQWLNYtclTYIYQpojDxhF3sMpqlenHdwQ1U6ckAdokQgUK357gXe+B0IsYCx4JL0ZZuO5isDb9krVlVYYOuvXnYeKdUBKyBUnxCmcaRkTQI+Wajvs/Ht8NpdluI8VA81opJiTIpDFXHjJWhckxg89B1wmxn7L4kXXVmRIRiqdSiXnz3q33HKBMno6i1QIDAQAB",
+  "name": "yt-dlp Studio",
+  "version": "4.1.0",
+  "description": "Native Rust yt-dlp Studio companion — playlist picker & grouping, pipelined downloads, queue, live cookies, themes, and background downloads.",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "clipboardWrite",
+    "cookies",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:9876/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_title": "yt-dlp Studio",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}
