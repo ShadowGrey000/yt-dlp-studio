@@ -1,4 +1,4 @@
-YT-DLP STUDIO v4.1.0 — NATIVE RUST EDITION (WINDOWS x64)
+YT-DLP STUDIO v4.1.1 — NATIVE RUST EDITION (WINDOWS x64)
 Native Rust desktop UI, decoupled background download engine, playlist picker/grouping,
 and Chrome/Edge companion extension for yt-dlp.
 No browser window or Python runtime is required to run the desktop app.

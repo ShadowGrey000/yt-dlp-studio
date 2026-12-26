@@ -10,9 +10,9 @@ runtime/Lib/site-packages/*.dist-info/ (METADATA and licenses directories).
 Source: https://github.com/yt-dlp/yt-dlp/tree/2026.10.21
 EJS source: https://github.com/yt-dlp/ejs
 
-Deno 2.9.8, MIT license: Deno-LICENSE.md
-Source and third-party notices: https://github.com/denoland/deno/tree/v2.9.8
-https://github.com/denoland/deno/blob/v2.9.8/third_party/README.md
+Deno 2.9.10, MIT license: Deno-LICENSE.md
+Source and third-party notices: https://github.com/denoland/deno/tree/v2.9.10
+https://github.com/denoland/deno/blob/v2.9.10/third_party/README.md
 
 FFmpeg shared Windows x64 build N-124032-gfcffc0e1c5-20260418
 GPLv3+; copied unmodified from the installed BtbN build with its shared DLLs.

@@ -1,4 +1,4 @@
-# yt-dlp Studio v4.1.0 (Native Rust Edition)
+# yt-dlp Studio v4.1.1 (Native Rust Edition)
 
 A **100% native Rust** desktop GUI, decoupled headless download engine, queue & playlist manager, and Chrome/Edge Manifest V3 companion extension for [`yt-dlp`](https://github.com/yt-dlp/yt-dlp). Generate PowerShell/CMD commands or run pipelined concurrent downloads & FFmpeg post-processing with playlist selection/grouping, live progress, clipping, subtitles, SponsorBlock, and live browser cookie forwarding—with **zero browser window dependency** and **no Python runtime required for the app**.
 
@@ -13,6 +13,11 @@ A **100% native Rust** desktop GUI, decoupled headless download engine, queue & 
 | <img src="Pics/extensions.png" alt="Chrome and Edge Extension Popup" width="100%"> | <img src="Pics/finished%20downloads.png" alt="Finished Downloads with Grouped Playlist Card" width="100%"> |
 | **App Settings (Sync, Themes & Limits)** | **Setup & Extension Diagnostics** |
 | <img src="Pics/app%20setting.png" alt="App Settings — Themes, Sync, and Concurrency Limits" width="100%"> | <img src="Pics/setup.png" alt="Setup and Extension Native Host Diagnostics" width="100%"> |
+
+## What’s New in v4.1.1
+
+- **Browser cookies stay with their site:** With extension cookies on, a link to a site such as `example.co.uk` also put the cookies of every other `.co.uk` site in the temporary cookie file. Only the cookies of the site itself are passed on now. YouTube links still include Google's cookies, which its sign-in needs.
+- **Checked tool downloads:** `tools\download-tools.cmd` compares every download with the SHA-256 that GitHub lists for it.
 
 ## What’s New in v4.1.0
 
@@ -58,7 +63,7 @@ tools/yt-dlp.exe + tools/ffmpeg.exe + tools/ffprobe.exe + tools/deno.exe
 
 | File / Folder | Purpose |
 | --- | --- |
-| `Cargo.toml` / `build.rs` | Rust crate configuration (`v4.1.0`) and Windows icon/version resource embedding (`studio.ico`). |
+| `Cargo.toml` / `build.rs` | Rust crate configuration (`v4.1.1`) and Windows icon/version resource embedding (`studio.ico`). |
 | `src/main.rs` | Main entry point (`yt-dlp-studio.exe`) launching the decoupled GUI client, `--background` service, `--connect-extension`, and `--disconnect-extension`. |
 | `src/bin/native_host.rs` | Console stdio entry point (`yt-dlp-studio-native-host.exe`) invoked by Chrome/Edge Native Messaging. |
 | `src/gui.rs` | Native `egui`/`eframe` desktop interface (all 6 tabs, playlist picker modal, grouped playlist cards, 4 view modes, bottom process bar, modals, and toasts). |
