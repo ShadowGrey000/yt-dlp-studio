@@ -31,3 +31,7 @@ SETTINGS AND BACKGROUND DOWNLOADS
 - Closing the desktop window never interrupts active downloads or browser extension sessions;
   the background engine finishes active work and exits automatically once idle.
 - Do not share connection.json or your connection key.
+
+Copyright (c) 2026 ShadowGrey000. All Rights Reserved.
+Free for personal, non-commercial use. See the full terms at
+https://github.com/ShadowGrey000/yt-dlp-studio/blob/main/LICENSE

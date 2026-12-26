@@ -132,6 +132,6 @@ cargo test
 
 ## License
 
-[Personal use terms](LICENSE).
+Copyright © 2026 ShadowGrey000. All Rights Reserved. Free for personal, non-commercial use. See [LICENSE](LICENSE) for details.
 
 Third-party tools bundled in releases (`yt-dlp`, `FFmpeg`, `Deno`) remain under their respective licenses—see `licenses/THIRD-PARTY-NOTICES.txt`.
