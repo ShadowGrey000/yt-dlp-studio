@@ -21,6 +21,9 @@ if errorlevel 1 (
   goto :fail
 )
 
+:: Downloads a release file and compares it with the SHA-256 GitHub recorded when it was uploaded.
+set "GET_ASSET=function Get-Asset($repo, $release, $name, $out) { $asset = (Invoke-RestMethod -UseBasicParsing -Uri ('https://api.github.com/repos/' + $repo + '/releases/' + $release)).assets | Where-Object { $_.name -eq $name }; if ($asset.digest -notmatch '^sha256:[0-9a-f]{64}$') { throw ('GitHub lists no SHA-256 for ' + $name) }; Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $out -UseBasicParsing; if (('sha256:' + (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash) -ne $asset.digest) { throw ($name + ' does not match its SHA-256, so it was not used. Run this again.') } };"
+
 :: 1. yt-dlp standalone Windows x64 executable (no Python required)
 if "%FORCE%"=="0" if exist "%TOOLS_DIR%\yt-dlp.exe" (
   echo [OK] yt-dlp.exe already exists in tools\ ^(pass --force to re-download^).
@@ -31,9 +34,11 @@ echo [1/3] Downloading standalone yt-dlp.exe...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference = 'Stop';" ^
   "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;" ^
-  "$url = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe';" ^
+  "%GET_ASSET%" ^
   "$dest = Join-Path '%TOOLS_DIR%' 'yt-dlp.exe';" ^
-  "Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing;"
+  "$new = $dest + '.new';" ^
+  "Get-Asset 'yt-dlp/yt-dlp' 'latest' 'yt-dlp.exe' $new;" ^
+  "Move-Item -LiteralPath $new -Destination $dest -Force;"
 if errorlevel 1 (
   echo [ERROR] Failed to download yt-dlp.exe.
   goto :fail
@@ -56,8 +61,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$zip = Join-Path $tmp 'ffmpeg.zip';" ^
   "New-Item -ItemType Directory -Path $tmp -Force | Out-Null;" ^
   "try {" ^
-  "  $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';" ^
-  "  Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing;" ^
+  "  %GET_ASSET%" ^
+  "  Get-Asset 'BtbN/FFmpeg-Builds' 'tags/latest' 'ffmpeg-master-latest-win64-gpl.zip' $zip;" ^
   "  Expand-Archive -Path $zip -DestinationPath $tmp -Force;" ^
   "  $bin = Get-ChildItem -Path $tmp -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1;" ^
   "  if (-not $bin) { throw 'ffmpeg.exe was not found in the downloaded archive.' }" ^
@@ -86,8 +91,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$zip = Join-Path $tmp 'deno.zip';" ^
   "New-Item -ItemType Directory -Path $tmp -Force | Out-Null;" ^
   "try {" ^
-  "  $url = 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip';" ^
-  "  Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing;" ^
+  "  %GET_ASSET%" ^
+  "  Get-Asset 'denoland/deno' 'latest' 'deno-x86_64-pc-windows-msvc.zip' $zip;" ^
   "  Expand-Archive -Path $zip -DestinationPath $tmp -Force;" ^
   "  $bin = Get-ChildItem -Path $tmp -Recurse -Filter 'deno.exe' | Select-Object -First 1;" ^
   "  if (-not $bin) { throw 'deno.exe was not found in the downloaded archive.' }" ^
