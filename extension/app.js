@@ -841,6 +841,15 @@
     });
   }
 
+  // The site a host belongs to, for the cookies of its other subdomains. Browsers refuse cookies for shared endings
+  // such as co.uk, so the shortest domain that has one is the site itself. Cutting the name to two parts is not safe.
+  function siteOf(host, cookies) {
+    const parents = cookies
+      .map((c) => String(c?.domain || '').replace(/^\./, '').toLowerCase())
+      .filter((domain) => domain && (host === domain || host.endsWith(`.${domain}`)));
+    return parents.sort((a, b) => a.length - b.length)[0] || host;
+  }
+
   async function exportCookiesForUrls(urls) {
     if (typeof chrome === 'undefined' || !chrome.cookies || !chrome.cookies.getAll) return '';
     const seen = new Map();
@@ -851,16 +860,16 @@
     for (const rawUrl of urls || []) {
       try {
         const u = new URL(rawUrl);
+        const host = u.hostname.toLowerCase();
         if (!originsQueried.has(u.origin)) {
           originsQueried.add(u.origin);
-          queries.push(queryChromeCookies({ url: rawUrl }));
-        }
-        const host = u.hostname.toLowerCase();
-        const parts = host.split('.').filter(Boolean);
-        const rootDomain = parts.length >= 2 ? parts.slice(-2).join('.') : host;
-        if (rootDomain && !domainsQueried.has(rootDomain)) {
-          domainsQueried.add(rootDomain);
-          queries.push(queryChromeCookies({ domain: rootDomain }));
+          const own = await queryChromeCookies({ url: rawUrl });
+          queries.push(own);
+          const site = siteOf(host, own);
+          if (site && !domainsQueried.has(site)) {
+            domainsQueried.add(site);
+            queries.push(queryChromeCookies({ domain: site }));
+          }
         }
         if (host.includes('youtube.com') || host === 'youtu.be') {
           if (!domainsQueried.has('youtube.com')) {
