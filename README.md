@@ -6,6 +6,18 @@ A **100% native Rust** desktop GUI, decoupled headless download engine, queue & 
   <img src="Pics/main.png" alt="yt-dlp Studio Desktop App — Downloader Workspace" width="100%">
 </p>
 
+## One-command installation (Windows x64)
+
+This downloads v4.1.2-r1, checks its SHA-256 hash and extracts it into `yt-dlp-studio-v4.1.2-r1` in your home folder. It stops if that folder already exists.
+
+**Windows PowerShell**
+
+```powershell
+& { $ErrorActionPreference="Stop"; $d="$HOME/yt-dlp-studio-v4.1.2-r1"; $z=[IO.Path]::GetTempFileName(); try { curl.exe -fLsS "https://github.com/ShadowGrey000/yt-dlp-studio/releases/download/v4.1.2-r1/yt-dlp-studio-v4.1.2-windows-x64-portable.zip" -o $z; if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $z).Hash -ne "b69f5da9c345bf795fc5fc5b95938660b78ecc4e508e6280417cbf687dbcb737") { throw "Download or checksum failed" }; New-Item -ItemType Directory -Path $d | Out-Null; tar.exe -xf $z -C $d; if ($LASTEXITCODE) { throw "Extraction failed" }; Invoke-Item -LiteralPath "$d/yt-dlp-studio" } finally { Remove-Item -LiteralPath $z } }
+```
+
+Open `yt-dlp-studio.exe` in the folder that opens. Keep the other files alongside it.
+
 ## Screenshots
 
 | Chrome / Edge Companion Extension | Finished Downloads (Grouped Playlists) |
