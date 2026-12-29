@@ -6,17 +6,25 @@ A **100% native Rust** desktop GUI, decoupled headless download engine, queue & 
   <img src="Pics/main.png" alt="yt-dlp Studio Desktop App — Downloader Workspace" width="100%">
 </p>
 
-## One-command installation (Windows x64)
+## Install (Windows x64)
 
-This downloads v4.1.2-r1, checks its SHA-256 hash and extracts it into `yt-dlp-studio-v4.1.2-r1` in your home folder. It stops if that folder already exists.
-
-**Windows PowerShell**
+Paste this into PowerShell:
 
 ```powershell
-& { $ErrorActionPreference="Stop"; $d="$HOME/yt-dlp-studio-v4.1.2-r1"; $z=[IO.Path]::GetTempFileName(); try { curl.exe -fLsS "https://github.com/ShadowGrey000/yt-dlp-studio/releases/download/v4.1.2-r1/yt-dlp-studio-v4.1.2-windows-x64-portable.zip" -o $z; if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $z).Hash -ne "b69f5da9c345bf795fc5fc5b95938660b78ecc4e508e6280417cbf687dbcb737") { throw "Download or checksum failed" }; New-Item -ItemType Directory -Path $d | Out-Null; tar.exe -xf $z -C $d; if ($LASTEXITCODE) { throw "Extraction failed" }; Invoke-Item -LiteralPath "$d/yt-dlp-studio" } finally { Remove-Item -LiteralPath $z } }
+irm https://raw.githubusercontent.com/ShadowGrey000/yt-dlp-studio/main/install.ps1 | iex
 ```
 
-Open `yt-dlp-studio.exe` in the folder that opens. Keep the other files alongside it.
+It downloads the latest release, checks its SHA-256 hash, installs it in `%LOCALAPPDATA%\Programs\yt-dlp-studio` and adds a Start menu entry. No administrator access is needed.
+
+Run it again to update. Your settings and downloads are kept, also when you uninstall.
+
+**Uninstall** on Windows:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ShadowGrey000/yt-dlp-studio/main/install.ps1))) -Uninstall
+```
+
+Without a command: download the ZIP from the [latest release](https://github.com/ShadowGrey000/yt-dlp-studio/releases/latest), extract all of it and keep the files together.
 
 ## Screenshots
 
