@@ -10,8 +10,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::config::AppSettings;
+use crate::diagnose::diagnose;
+use crate::file_ops::{discard_file, is_partial_file};
+use crate::media_preview::MediaPreview;
 use crate::model::{
-    build_execution_spec, is_valid_url, is_youtube_url, normalize_directory,
+    archive_file, build_execution_spec, is_valid_url, is_youtube_url, normalize_directory,
     validate_playlist_items,
 };
 use crate::tools::{augmented_path, resolve_ytdlp};
@@ -27,6 +31,8 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const MAX_LOGS: usize = 500;
 const MAX_JOBS: usize = 500;
 const MAX_BATCH_ITEMS: usize = 2000;
+/// Part of the line yt-dlp prints when the download archive already lists an item.
+const ALREADY_IN_ARCHIVE: &str = "has already been recorded in the archive";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlaylistEntry {
@@ -41,6 +47,9 @@ pub struct PlaylistEntry {
     pub uploader: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
+    /// Announced, but not online yet.
+    #[serde(default)]
+    pub upcoming: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -198,6 +207,7 @@ fn collect_playlist_entries(
                 duration_label: format_duration_label(duration),
                 uploader,
                 thumbnail,
+                upcoming: obj.get("live_status").and_then(|v| v.as_str()) == Some("is_upcoming"),
             });
         }
     }
@@ -262,6 +272,7 @@ pub fn parse_playlist_json(data: &Value, source_url: &str) -> PlaylistFetchResul
             duration_label: format_duration_label(duration),
             uploader: uploader.clone(),
             thumbnail,
+            upcoming: root.get("live_status").and_then(|v| v.as_str()) == Some("is_upcoming"),
         });
     }
 
@@ -354,6 +365,24 @@ pub struct JobSnapshot {
     pub eta: String,
     pub cursor: usize,
     pub logs: Vec<String>,
+    /// What to do about a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_hint: Option<String>,
+    /// Nothing was downloaded, because the download archive already lists it.
+    #[serde(default)]
+    pub skipped: bool,
+}
+
+impl JobSnapshot {
+    /// Label for the button that runs this job again, or `None` if there is no reason to.
+    pub fn retry_label(&self) -> Option<&'static str> {
+        match self.status {
+            JobStatus::Cancelled => Some("Resume"),
+            JobStatus::Error => Some("Redownload"),
+            JobStatus::Finished if self.skipped => Some("Download anyway"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,6 +400,12 @@ pub struct QueueItemSummary {
     pub playlist_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist_total: Option<usize>,
+    /// Unix time at which this item starts by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<u64>,
+    /// Why the item is waiting, such as the error before a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub payload: Map<String, Value>,
 }
 
@@ -389,7 +424,77 @@ struct QueueEntry {
     playlist_index: Option<usize>,
     #[serde(default)]
     playlist_total: Option<usize>,
+    #[serde(default)]
+    start_at: Option<u64>,
+    #[serde(default)]
+    note: Option<String>,
+    /// How often this download was already retried automatically.
+    #[serde(default)]
+    attempt: usize,
     payload: Map<String, Value>,
+}
+
+impl QueueEntry {
+    /// Builds an entry from a request. A `startAt` time moves out of the payload, so it applies once.
+    fn from_payload(mut payload: Map<String, Value>) -> Self {
+        let start_at = payload.remove("startAt").and_then(|v| v.as_u64());
+        let (title, urls, format_summary, directory) = summarize_payload(&payload);
+        let (playlist_id, playlist_title, playlist_index, playlist_total) =
+            extract_playlist_meta(&payload);
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            urls,
+            format_summary,
+            directory,
+            playlist_id,
+            playlist_title,
+            playlist_index,
+            playlist_total,
+            start_at,
+            note: None,
+            attempt: 0,
+            payload,
+        }
+    }
+}
+
+/// The link in `url`, or the first one in `urls`.
+fn requested_url(payload: &Map<String, Value>) -> Result<String, (u16, String)> {
+    let first = payload.get("urls").and_then(|v| v.as_array()).and_then(|a| a.first());
+    let url = [payload.get("url"), first]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .ok_or_else(|| (400, "Enter a valid playlist URL.".to_string()))?;
+    if !is_valid_url(url) {
+        return Err((400, "Use a complete HTTP or HTTPS link.".to_string()));
+    }
+    Ok(url.to_string())
+}
+
+/// Seconds since 1970.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Waits 15 seconds before the first automatic retry, then 1, 4 and 16 minutes.
+fn retry_delay_seconds(attempt: usize) -> u64 {
+    15 * 4u64.pow(attempt.min(4) as u32)
+}
+
+/// What finished since downloads last stopped, for one summary notification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinishedReport {
+    pub finished: usize,
+    pub failed: usize,
+    pub last_title: String,
+    pub last_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -418,6 +523,10 @@ struct PersistedJob {
     size: String,
     #[serde(default)]
     logs: Vec<String>,
+    #[serde(default)]
+    error_hint: Option<String>,
+    #[serde(default)]
+    skipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -460,6 +569,9 @@ struct JobRecord {
     cancel: Arc<AtomicBool>,
     requeued: bool,
     child_pid: Option<u32>,
+    attempt: usize,
+    error_hint: Option<String>,
+    skipped: bool,
 }
 
 fn extract_playlist_meta(
@@ -534,7 +646,19 @@ impl JobRecord {
             cancel: Arc::new(AtomicBool::new(false)),
             requeued: false,
             child_pid: None,
+            attempt: 0,
+            error_hint: None,
+            skipped: false,
         }
+    }
+
+    /// The request for running this job again. Repeating a skipped one means the user wants it.
+    fn retry_payload(&self) -> Map<String, Value> {
+        let mut payload = self.payload.clone();
+        if self.skipped {
+            payload.insert("forceDownload".to_string(), Value::Bool(true));
+        }
+        payload
     }
 
     fn push_log(&mut self, line: &str) {
@@ -574,6 +698,8 @@ impl JobRecord {
             eta: self.eta.clone(),
             cursor: self.cursor,
             logs,
+            error_hint: self.error_hint.clone(),
+            skipped: self.skipped,
         }
     }
 }
@@ -944,9 +1070,25 @@ struct JobStore {
     auto_start_queue: bool,
     max_concurrent: usize,
     max_concurrent_processing: usize,
+    speed_limit_mb: f32,
+    auto_retries: usize,
+    report: FinishedReport,
 }
 
 impl JobStore {
+    /// Position of the next entry that may start: a scheduled one whose time has come, or an
+    /// ordinary one while the queue is running.
+    fn next_ready(&self, now: u64) -> Option<usize> {
+        self.queue.iter().position(|q| match q.start_at {
+            Some(at) => at <= now,
+            None => self.queue_running,
+        })
+    }
+
+    fn has_unscheduled(&self) -> bool {
+        self.queue.iter().any(|q| q.start_at.is_none())
+    }
+
     fn running_count(&self) -> usize {
         self.jobs.values().filter(|j| !j.status.is_terminal()).count()
     }
@@ -980,6 +1122,8 @@ pub struct JobManager {
     root: PathBuf,
     data_dir: Option<PathBuf>,
     store: Arc<Mutex<JobStore>>,
+    /// Held while saving, so an older snapshot never overwrites a newer one.
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl JobManager {
@@ -997,6 +1141,9 @@ impl JobManager {
             auto_start_queue: false,
             max_concurrent: 2,
             max_concurrent_processing: 2,
+            speed_limit_mb: 0.0,
+            auto_retries: 0,
+            report: FinishedReport::default(),
         };
 
         if let Some(ref dd) = data_dir {
@@ -1063,6 +1210,9 @@ impl JobManager {
                                 cancel: Arc::new(AtomicBool::new(false)),
                                 requeued: false,
                                 child_pid: None,
+                                attempt: 0,
+                                error_hint: pj.error_hint,
+                                skipped: pj.skipped,
                             },
                         );
                     }
@@ -1074,6 +1224,7 @@ impl JobManager {
             root,
             data_dir,
             store: Arc::new(Mutex::new(store)),
+            save_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1081,6 +1232,7 @@ impl JobManager {
         let Some(ref dd) = self.data_dir else {
             return;
         };
+        let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let persisted = {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let queue: Vec<QueueEntry> = store
@@ -1125,6 +1277,8 @@ impl JobManager {
                         progress_known: j.progress_known,
                         size: j.size.clone(),
                         logs,
+                        error_hint: j.error_hint.clone(),
+                        skipped: j.skipped,
                     }
                 })
                 .collect();
@@ -1181,6 +1335,48 @@ impl JobManager {
     pub fn set_auto_start_queue(&self, enabled: bool) {
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         store.auto_start_queue = enabled;
+    }
+
+    /// Applies the limits and retry count from the app settings.
+    pub fn apply_app_settings(&self, settings: &AppSettings) {
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.speed_limit_mb = settings.speed_limit_mb;
+            store.auto_retries = settings.auto_retries;
+        }
+        self.set_max_concurrent(settings.max_concurrent);
+        self.set_max_concurrent_processing(settings.max_concurrent_processing);
+    }
+
+    /// Whether any queued item is waiting for its start time.
+    pub fn has_scheduled(&self) -> bool {
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.queue.iter().any(|q| q.start_at.is_some())
+    }
+
+    /// Sets or clears the time at which a queued item starts by itself.
+    pub fn schedule_queue_item(&self, id: &str, start_at: Option<u64>) -> Result<(), String> {
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = store.queue.iter_mut().find(|q| q.id == id) else {
+                return Err("Queued item no longer exists.".to_string());
+            };
+            entry.start_at = start_at;
+            entry.note = None;
+        }
+        self.save_session_state();
+        self.process_queue();
+        Ok(())
+    }
+
+    /// Returns what finished once nothing is left to run, and starts counting again.
+    pub fn take_finished_report(&self) -> Option<FinishedReport> {
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = store.running_count() > 0 || (store.queue_running && store.has_unscheduled());
+        if busy || store.report == FinishedReport::default() {
+            return None;
+        }
+        Some(std::mem::take(&mut store.report))
     }
 
     pub fn start_queue(&self) {
@@ -1294,6 +1490,8 @@ impl JobManager {
                 playlist_title: q.playlist_title.clone(),
                 playlist_index: q.playlist_index,
                 playlist_total: q.playlist_total,
+                start_at: q.start_at,
+                note: q.note.clone(),
                 payload: q.payload.clone(),
             })
             .collect()
@@ -1423,23 +1621,9 @@ impl JobManager {
         {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             for single_payload in singles {
-                let (title, u_vec, format_summary, directory) = summarize_payload(&single_payload);
-                let (playlist_id, playlist_title, playlist_index, playlist_total) =
-                    extract_playlist_meta(&single_payload);
-                let id = uuid::Uuid::new_v4().to_string();
-                store.queue.push_back(QueueEntry {
-                    id: id.clone(),
-                    title,
-                    urls: u_vec,
-                    format_summary,
-                    directory,
-                    playlist_id,
-                    playlist_title,
-                    playlist_index,
-                    playlist_total,
-                    payload: single_payload,
-                });
-                created_ids.push(id);
+                let entry = QueueEntry::from_payload(single_payload);
+                created_ids.push(entry.id.clone());
+                store.queue.push_back(entry);
             }
         }
 
@@ -1466,7 +1650,7 @@ impl JobManager {
                 remaining_to_queue.push(single);
                 continue;
             }
-            match self.start_job_internal(&single, false) {
+            match self.start_job_internal(&single, false, 0) {
                 Ok(id) => started_ids.push(id),
                 Err((409, _)) => {
                     hit_limit = true;
@@ -1484,25 +1668,9 @@ impl JobManager {
         if !remaining_to_queue.is_empty() {
             {
                 let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                for single_payload in remaining_to_queue {
-                    let (title, u_vec, format_summary, directory) =
-                        summarize_payload(&single_payload);
-                    let (playlist_id, playlist_title, playlist_index, playlist_total) =
-                        extract_playlist_meta(&single_payload);
-                    let id = uuid::Uuid::new_v4().to_string();
-                    store.queue.push_back(QueueEntry {
-                        id,
-                        title,
-                        urls: u_vec,
-                        format_summary,
-                        directory,
-                        playlist_id,
-                        playlist_title,
-                        playlist_index,
-                        playlist_total,
-                        payload: single_payload,
-                    });
-                }
+                store
+                    .queue
+                    .extend(remaining_to_queue.into_iter().map(QueueEntry::from_payload));
                 store.queue_running = true;
             }
             self.save_session_state();
@@ -1516,105 +1684,112 @@ impl JobManager {
         }
     }
 
-    /// Fetches all video/audio items in a playlist using `yt-dlp --flat-playlist --dump-single-json`
-    /// without downloading any media files.
+    /// Lists every video or audio item of a playlist without downloading anything.
     pub fn fetch_playlist(
         &self,
         payload: &Map<String, Value>,
     ) -> Result<PlaylistFetchResult, (u16, String)> {
-        let raw_url = payload
-            .get("url")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                payload
-                    .get("urls")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .ok_or_else(|| (400, "Enter a valid playlist URL.".to_string()))?;
-
-        if !is_valid_url(&raw_url) {
-            return Err((400, "Use a complete HTTP or HTTPS playlist link.".to_string()));
-        }
-
-        let exec_mode = payload
-            .get("execMode")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim())
-            .filter(|s| *s == "python" || *s == "yt-dlp")
-            .unwrap_or("yt-dlp");
-
-        let ytdlp = resolve_ytdlp(&self.root, exec_mode).map_err(|e| (400, e))?;
-
+        let url = requested_url(payload)?;
         let raw_items = payload
             .get("playlistItems")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        let validated_items = if !raw_items.is_empty() {
-            validate_playlist_items(raw_items).map_err(|e| (400, e))?
-        } else {
-            String::new()
-        };
-
-        let cookies_txt: Option<String> = match payload.get("cookiesTxt") {
-            Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 393_216 => {
-                Some(s.trim().to_string())
+        let mut args: Vec<String> = vec!["--flat-playlist".into(), "--yes-playlist".into()];
+        if !raw_items.is_empty() {
+            let items = validate_playlist_items(raw_items).map_err(|e| (400, e))?;
+            if !items.is_empty() {
+                args.extend(["--playlist-items".into(), items]);
             }
-            _ => None,
-        };
-        let cookies_browser = payload
-            .get("cookiesBrowser")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim())
-            .unwrap_or("none");
-        let youtube_support = payload
-            .get("youtubeSupport")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        }
 
-        let fetch_id = uuid::Uuid::new_v4().to_string();
-        let cookie_file: Option<PathBuf> = cookies_txt.as_ref().and_then(|txt| {
-            let p = std::env::temp_dir().join(format!("ytdlp-studio-pl-cookies-{fetch_id}.txt"));
-            std::fs::write(&p, txt).ok().map(|()| p)
-        });
+        let parsed = self.query_json(payload, &url, args)?;
+        let result = parse_playlist_json(&parsed, &url);
+        if result.entries.is_empty() {
+            return Err((
+                404,
+                "No downloadable videos or audios were found in this playlist.".to_string(),
+            ));
+        }
+        Ok(result)
+    }
+
+    /// Reads one video's title, thumbnail, qualities and sizes without downloading it.
+    pub fn preview_media(
+        &self,
+        payload: &Map<String, Value>,
+    ) -> Result<MediaPreview, (u16, String)> {
+        let url = requested_url(payload)?;
+        let stem = std::env::temp_dir().join(format!("ytdlp-studio-preview-{}", uuid::Uuid::new_v4()));
+        let args = [
+            "--no-playlist",
+            "--playlist-items",
+            "1",
+            "--no-simulate",
+            "--skip-download",
+            "--write-thumbnail",
+            "--convert-thumbnails",
+            "jpg",
+            "--ppa",
+            "ThumbnailsConvertor+ffmpeg_o:-vf scale=480:-2",
+            "-o",
+        ];
+        let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        args.push(format!("{}.%(ext)s", stem.display()));
+        // No picture for the playlist itself, only for the video.
+        args.extend(["-o".to_string(), "pl_thumbnail:".to_string()]);
+
+        let parsed = self.query_json(payload, &url, args);
+        let thumbnail_path = stem.with_extension("jpg");
+        let thumbnail = std::fs::read(&thumbnail_path).ok();
+        for extension in ["jpg", "webp", "png", "image"] {
+            let _ = std::fs::remove_file(stem.with_extension(extension));
+        }
+        MediaPreview::from_json(&parsed?, thumbnail.as_deref()).map_err(|e| (404, e))
+    }
+
+    /// Runs yt-dlp for information only and returns its JSON.
+    fn query_json(
+        &self,
+        payload: &Map<String, Value>,
+        url: &str,
+        mode_args: Vec<String>,
+    ) -> Result<Value, (u16, String)> {
+        let text = |name: &str| payload.get(name).and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        let exec_mode = if text("execMode") == "python" { "python" } else { "yt-dlp" };
+        let ytdlp = resolve_ytdlp(&self.root, exec_mode).map_err(|e| (400, e))?;
 
         let mut args: Vec<String> = vec![
             "--ignore-config".into(),
             "--no-warnings".into(),
-            "--flat-playlist".into(),
-            "--yes-playlist".into(),
             "--dump-single-json".into(),
         ];
+        args.extend(mode_args);
 
-        if !validated_items.is_empty() {
-            args.push("--playlist-items".into());
-            args.push(validated_items);
+        const MAX_COOKIE_BYTES: usize = 393_216;
+        let cookies = text("cookiesTxt");
+        let cookie_file = (!cookies.is_empty() && cookies.len() <= MAX_COOKIE_BYTES)
+            .then(|| {
+                let name = format!("ytdlp-studio-pl-cookies-{}.txt", uuid::Uuid::new_v4());
+                let path = std::env::temp_dir().join(name);
+                std::fs::write(&path, cookies).ok().map(|()| path)
+            })
+            .flatten();
+        let browser = text("cookiesBrowser");
+        if let Some(ref file) = cookie_file {
+            args.extend(["--cookies".into(), file.to_string_lossy().into_owned()]);
+        } else if matches!(browser, "chrome" | "edge" | "firefox" | "brave") {
+            args.extend(["--cookies-from-browser".into(), browser.to_string()]);
         }
 
-        if let Some(ref cf) = cookie_file {
-            args.push("--cookies".into());
-            args.push(cf.to_string_lossy().into_owned());
-        } else if matches!(
-            cookies_browser,
-            "chrome" | "edge" | "firefox" | "brave"
-        ) {
-            args.push("--cookies-from-browser".into());
-            args.push(cookies_browser.to_string());
+        let youtube_support = payload
+            .get("youtubeSupport")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if youtube_support && is_youtube_url(url) {
+            args.extend(["--remote-components".into(), "ejs:github".into()]);
         }
-
-        if youtube_support && is_youtube_url(&raw_url) {
-            args.push("--remote-components".into());
-            args.push("ejs:github".into());
-        }
-
-        args.push("--".into());
-        args.push(raw_url.clone());
+        args.extend(["--".into(), url.to_string()]);
 
         let mut cmd = Command::new(&ytdlp.program);
         cmd.args(&ytdlp.prefix_args)
@@ -1625,48 +1800,25 @@ impl JobManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-
         #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
 
         let output = cmd.output();
-        if let Some(ref cf) = cookie_file {
-            let _ = std::fs::remove_file(cf);
+        if let Some(ref file) = cookie_file {
+            let _ = std::fs::remove_file(file);
         }
-
         let output = output.map_err(|e| (500, format!("Failed to run yt-dlp: {e}")))?;
 
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let stderr_str = String::from_utf8_lossy(&output.stderr);
-
         if !output.status.success() {
-            let err_line = stderr_str
-                .lines()
-                .rev()
-                .map(|l| l.trim())
-                .find(|l| !l.is_empty())
-                .unwrap_or("Could not fetch playlist information.");
-            return Err((400, err_line.to_string()));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = match diagnose(stderr.lines()) {
+                Some(d) => format!("{}. {}", d.reason.trim_end_matches('.'), d.hint),
+                None => "Could not read this link.".to_string(),
+            };
+            return Err((400, message));
         }
-
-        let parsed: Value = serde_json::from_str(stdout_str.trim()).map_err(|e| {
-            (
-                500,
-                format!("Could not parse playlist data from yt-dlp: {e}"),
-            )
-        })?;
-
-        let result = parse_playlist_json(&parsed, &raw_url);
-        if result.entries.is_empty() {
-            return Err((
-                404,
-                "No downloadable videos or audios were found in this playlist.".to_string(),
-            ));
-        }
-
-        Ok(result)
+        serde_json::from_slice(&output.stdout)
+            .map_err(|e| (500, format!("Could not read yt-dlp's answer: {e}")))
     }
 
     /// Backwards-compatible single-entry enqueue helper (splits per-link if multiple URLs).
@@ -1814,7 +1966,7 @@ impl JobManager {
             };
             store.queue.remove(pos).unwrap()
         };
-        match self.start_job_internal(&entry.payload, true) {
+        match self.start_job_internal(&entry.payload, true, entry.attempt) {
             Ok(jid) => Ok(jid),
             Err(err) => {
                 let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -1824,41 +1976,53 @@ impl JobManager {
         }
     }
 
+    /// Starts queued items until the limits are reached. Scheduled items start once they are due,
+    /// even while the queue is paused.
     pub fn process_queue(&self) {
         loop {
-            let next_entry = {
+            let (position, mut entry) = {
                 let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                if !store.queue_running {
-                    None
-                } else if store.queue.is_empty() {
+                if !store.has_unscheduled() {
                     store.queue_running = false;
-                    None
-                } else if !store.can_launch_download() {
-                    None
-                } else {
-                    store.queue.pop_front()
                 }
+                if !store.can_launch_download() {
+                    return;
+                }
+                let Some(position) = store.next_ready(unix_now()) else {
+                    return;
+                };
+                let Some(entry) = store.queue.remove(position) else {
+                    return;
+                };
+                (position, entry)
             };
-            let Some(entry) = next_entry else {
-                break;
+            let Err((code, message)) = self.start_job_internal(&entry.payload, false, entry.attempt)
+            else {
+                continue;
             };
-            if self.start_job_internal(&entry.payload, false).is_err() {
-                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                store.queue.push_front(entry);
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            const LIMIT_REACHED: u16 = 409;
+            if code != LIMIT_REACHED {
+                // Starting it again would fail the same way, so wait for the user.
+                entry.start_at = None;
+                entry.note = Some(message);
                 store.queue_running = false;
-                break;
             }
+            let position = position.min(store.queue.len());
+            store.queue.insert(position, entry);
+            return;
         }
     }
 
     pub fn start_job(&self, payload: &Map<String, Value>) -> Result<String, (u16, String)> {
-        self.start_job_internal(payload, false)
+        self.start_job_internal(payload, false, 0)
     }
 
     fn start_job_internal(
         &self,
         payload: &Map<String, Value>,
         force_bypass_limit: bool,
+        attempt: usize,
     ) -> Result<String, (u16, String)> {
         let spec = build_execution_spec(payload).map_err(|e| (400, e))?;
         let ytdlp = resolve_ytdlp(&self.root, &spec.exec_mode).map_err(|e| (400, e))?;
@@ -1902,6 +2066,7 @@ impl JobManager {
                 spec.clip_requested,
                 spec.clip_duration_seconds,
             );
+            record.attempt = attempt;
             record.push_log("Starting yt-dlp. Progress is for the current media stream.");
             let cancel = record.cancel.clone();
             store.jobs.insert(id.clone(), record);
@@ -1909,6 +2074,14 @@ impl JobManager {
             store.active_job_id = Some(id.clone());
             (id, cancel)
         };
+        // Save now, so a crash or power cut leaves an entry that can be resumed.
+        self.save_session_state();
+
+        let archive = match &self.data_dir {
+            Some(dir) if spec.skip_downloaded => Some(archive_file(dir, spec.audio_only)),
+            _ => None,
+        };
+        let speed_limit_mb = self.store.lock().unwrap_or_else(|e| e.into_inner()).speed_limit_mb;
 
         let mgr = self.clone();
         let store_ref = self.store.clone();
@@ -1930,19 +2103,6 @@ impl JobManager {
                 std::env::current_dir().unwrap_or_else(|_| root_clone.clone())
             };
 
-            // Snapshot directory before yt-dlp runs so any newly created temp files (.part/.webp/.ytdl) are always tracked
-            let mut before_snapshot: HashMap<PathBuf, Option<std::time::SystemTime>> =
-                HashMap::new();
-            if let Ok(entries) = std::fs::read_dir(&effective_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
-                        before_snapshot.insert(p, mtime);
-                    }
-                }
-            }
-
             // Use yt-dlp --print-to-file (always UTF-8!) to capture exact lossless Unicode filenames
             let track_file = std::env::temp_dir().join(format!("ytdlp-studio-files-{jid}.txt"));
             let _ = std::fs::remove_file(&track_file);
@@ -1962,7 +2122,8 @@ impl JobManager {
             let track_str = track_file.to_string_lossy().into_owned();
             let mut extra = vec![
                 "--print-to-file".to_string(),
-                "pre_process:%(filename)s".to_string(),
+                // Earlier stages run before the download archive is checked and do not know the extension.
+                "video:%(filename)s".to_string(),
                 track_str.clone(),
                 "--print-to-file".to_string(),
                 "after_move:%(filepath)s".to_string(),
@@ -1972,7 +2133,16 @@ impl JobManager {
                 extra.push("--cookies".to_string());
                 extra.push(cf.to_string_lossy().into_owned());
             }
+            if let Some(ref file) = archive {
+                extra.push("--download-archive".to_string());
+                extra.push(file.to_string_lossy().into_owned());
+            }
             run_args.splice(insert_pos..insert_pos, extra);
+            if speed_limit_mb > 0.0 {
+                // First, so that a limit in the user's extra options wins.
+                let bytes_per_second = (f64::from(speed_limit_mb) * 1_048_576.0) as u64;
+                run_args.splice(0..0, ["--limit-rate".to_string(), bytes_per_second.max(1).to_string()]);
+            }
 
             let mut cmd = Command::new(&ytdlp.program);
             cmd.args(&ytdlp.prefix_args)
@@ -2125,40 +2295,9 @@ impl JobManager {
                 let _ = std::fs::remove_file(cf);
             }
 
-            // Also capture any newly created/modified temp files in effective_dir during this job
-            if let Ok(entries) = std::fs::read_dir(&effective_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_file() {
-                        continue;
-                    }
-                    let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
-                    let is_new_or_updated = match before_snapshot.get(&p) {
-                        None => true,
-                        Some(old_mtime) => old_mtime != &mtime,
-                    };
-                    if !is_new_or_updated {
-                        continue;
-                    }
-                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    let is_media_temp = name.ends_with(".part")
-                        || name.ends_with(".ytdl")
-                        || name.contains(".part-Frag")
-                        || name.contains(".temp.")
-                        || name.ends_with(".webp")
-                        || name.ends_with(".jpg")
-                        || name.ends_with(".vtt")
-                        || name.ends_with(".srt");
-                    if is_media_temp {
-                        discovered_paths.push(p.to_string_lossy().into_owned());
-                    }
-                }
-            }
-
             {
                 let mut store = store_ref.lock().unwrap_or_else(|e| e.into_inner());
+                let auto_retries = store.auto_retries;
                 let remove_requeued = store
                     .jobs
                     .get(&jid)
@@ -2181,6 +2320,9 @@ impl JobManager {
                             }
                         }
                     }
+                    let mut retry: Option<QueueEntry> = None;
+                    let mut finished_title = None;
+                    let mut failure = None;
                     if j.cancel.load(Ordering::SeqCst) {
                         j.status = JobStatus::Cancelled;
                         j.phase_label = "Download stopped".to_string();
@@ -2189,7 +2331,14 @@ impl JobManager {
                         j.push_log("Download stopped");
                     } else if exit_code == 0 {
                         j.status = JobStatus::Finished;
-                        j.phase_label = "Download complete".to_string();
+                        j.skipped = j.output_paths.is_empty()
+                            && j.logs.iter().any(|l| l.contains(ALREADY_IN_ARCHIVE));
+                        j.phase_label = if j.skipped {
+                            "Already downloaded before, so it was skipped".to_string()
+                        } else {
+                            finished_title = Some(j.title.clone());
+                            "Download complete".to_string()
+                        };
                         j.percent = Some(100.0);
                         j.progress_known = true;
                         j.speed = "—".to_string();
@@ -2197,11 +2346,44 @@ impl JobManager {
                         j.push_log("Download complete.");
                     } else {
                         j.status = JobStatus::Error;
-                        let msg = format!("yt-dlp exited with code {exit_code}");
-                        j.phase_label = msg.clone();
+                        let diagnosis = diagnose(j.logs.iter().map(String::as_str));
+                        j.push_log(&format!("yt-dlp exited with code {exit_code}"));
                         j.speed = "—".to_string();
                         j.eta = "—".to_string();
-                        j.push_log(&msg);
+                        match diagnosis {
+                            Some(d) => {
+                                j.phase_label = d.reason;
+                                j.error_hint = Some(d.hint);
+                                if d.transient && j.attempt < auto_retries {
+                                    let mut entry = QueueEntry::from_payload(j.payload.clone());
+                                    entry.title = j.title.clone();
+                                    entry.attempt = j.attempt + 1;
+                                    entry.start_at = Some(unix_now() + retry_delay_seconds(j.attempt));
+                                    entry.note = Some(format!(
+                                        "{}. Automatic retry {} of {auto_retries}.",
+                                        j.phase_label, entry.attempt
+                                    ));
+                                    retry = Some(entry);
+                                }
+                            }
+                            None => {
+                                j.phase_label = format!("yt-dlp stopped unexpectedly (code {exit_code})");
+                                j.error_hint = Some("Open the activity log for details.".to_string());
+                            }
+                        }
+                        failure = Some((j.title.clone(), j.phase_label.clone()));
+                    }
+                    if let Some(entry) = retry {
+                        store.jobs.remove(&jid);
+                        store.order.retain(|x| x != &jid);
+                        store.queue.push_front(entry);
+                    } else if let Some(title) = finished_title {
+                        store.report.finished += 1;
+                        store.report.last_title = title;
+                    } else if let Some((title, reason)) = failure {
+                        store.report.failed += 1;
+                        store.report.last_title = title;
+                        store.report.last_error = reason;
                     }
                 }
             }
@@ -2219,7 +2401,7 @@ impl JobManager {
             let Some(job) = store.jobs.get(job_id) else {
                 return Err((404, "Job not found.".to_string()));
             };
-            job.payload.clone()
+            job.retry_payload()
         };
         let new_id = self.start_job(&payload)?;
         self.dismiss_job(job_id);
@@ -2247,7 +2429,7 @@ impl JobManager {
             let Some(target) = store.jobs.get(job_id) else {
                 return Err((404, "Job not found.".to_string()));
             };
-            let target_payload = target.payload.clone();
+            let target_payload = target.retry_payload();
 
             // Find an actively running job to move to the front of the Queue
             let active_id = store
@@ -2266,18 +2448,8 @@ impl JobManager {
                     active_job.phase_label = "Moving to queue…".to_string();
                     pid = active_job.child_pid;
 
-                    let entry = QueueEntry {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        title: active_job.title.clone(),
-                        urls: active_job.urls.clone(),
-                        format_summary: active_job.format_summary.clone(),
-                        directory: active_job.directory.clone(),
-                        playlist_id: active_job.playlist_id.clone(),
-                        playlist_title: active_job.playlist_title.clone(),
-                        playlist_index: active_job.playlist_index,
-                        playlist_total: active_job.playlist_total,
-                        payload: active_job.payload.clone(),
-                    };
+                    let mut entry = QueueEntry::from_payload(active_job.payload.clone());
+                    entry.title = active_job.title.clone();
                     store.queue.push_front(entry);
                     store.queue_running = true;
                 }
@@ -2289,7 +2461,7 @@ impl JobManager {
             thread::spawn(move || kill_process_tree(pid));
         }
 
-        let new_id = self.start_job_internal(&target_payload, true)?;
+        let new_id = self.start_job_internal(&target_payload, true, 0)?;
         self.dismiss_job(job_id);
         Ok(new_id)
     }
@@ -2324,20 +2496,6 @@ impl JobManager {
             }
         }
         self.save_session_state();
-    }
-
-    fn remove_file_with_retry(path: &Path) -> bool {
-        if !path.is_file() {
-            return false;
-        }
-        for attempt in 0..6 {
-            match std::fs::remove_file(path) {
-                Ok(()) => return true,
-                Err(_) if attempt < 5 => thread::sleep(Duration::from_millis(80)),
-                Err(_) => return false,
-            }
-        }
-        false
     }
 
     /// Strips `.ext` and optional yt-dlp format suffix `.f123` / `.f401` to get the common base stem.
@@ -2382,7 +2540,7 @@ impl JobManager {
                 format!("{raw_str}.part"),
                 format!("{raw_str}.ytdl"),
             ] {
-                if seen.insert(c.clone()) && Self::remove_file_with_retry(Path::new(&c)) {
+                if seen.insert(c.clone()) && discard_file(Path::new(&c)) {
                     deleted += 1;
                 }
             }
@@ -2407,17 +2565,14 @@ impl JobManager {
                         };
                         let is_frag_or_part = name.starts_with(&part_prefix)
                             || (name.starts_with(&stem_dot)
-                                && (name.ends_with(".part")
-                                    || name.ends_with(".ytdl")
-                                    || name.contains(".part-Frag")
-                                    || name.contains(".temp.")
+                                && (is_partial_file(name)
                                     || name.ends_with(".webp")
                                     || name.ends_with(".jpg")
                                     || name.ends_with(".vtt")
                                     || name.ends_with(".srt")));
                         if is_frag_or_part {
                             let full = p.to_string_lossy().into_owned();
-                            if seen.insert(full) && Self::remove_file_with_retry(&p) {
+                            if seen.insert(full) && discard_file(&p) {
                                 deleted += 1;
                             }
                         }

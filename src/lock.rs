@@ -33,21 +33,37 @@ impl SingleInstanceLock {
     }
 }
 
+#[cfg(windows)]
+fn find_gui_window() -> windows_sys::Win32::Foundation::HWND {
+    let title: Vec<u16> = "yt-dlp Studio".encode_utf16().chain([0]).collect();
+    // SAFETY: `title` is terminated and outlives the call.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(std::ptr::null(), title.as_ptr())
+    }
+}
+
+/// Asks the desktop window to close, as if the user had closed it.
+pub fn close_gui_window() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        let window = find_gui_window();
+        if !window.is_null() {
+            // SAFETY: posting a message is safe even if the window closes in the meantime.
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        }
+    }
+}
+
 /// Bring an already-open `yt-dlp Studio` desktop window to the foreground.
 #[cfg(windows)]
 pub fn focus_existing_gui_window() -> bool {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
 
-    let title: Vec<u16> = OsStr::new("yt-dlp Studio")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        let hwnd = find_gui_window();
         if !hwnd.is_null() {
             ShowWindow(hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_RESTORE);

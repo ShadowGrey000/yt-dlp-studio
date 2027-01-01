@@ -2,8 +2,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use url::Url;
+
+use crate::extra_args;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
@@ -51,6 +54,56 @@ pub struct DownloadSettings {
     pub exec_mode: String,
     #[serde(rename = "youtubeSupport")]
     pub youtube_support: bool,
+    /// Comma-separated SponsorBlock categories to cut out.
+    #[serde(rename = "sponsorCategories")]
+    pub sponsor_categories: String,
+    #[serde(rename = "splitChapters")]
+    pub split_chapters: bool,
+    #[serde(rename = "skipDownloaded")]
+    pub skip_downloaded: bool,
+    #[serde(rename = "extraArgs")]
+    pub extra_args: String,
+}
+
+/// SponsorBlock categories that can be removed, with their labels.
+pub const SPONSOR_CATEGORIES: &[(&str, &str)] = &[
+    ("sponsor", "Sponsors"),
+    ("selfpromo", "Self-promotion"),
+    ("interaction", "Like & subscribe reminders"),
+    ("intro", "Intros"),
+    ("outro", "End cards & credits"),
+    ("preview", "Previews & recaps"),
+    ("hook", "Hooks & greetings"),
+    ("filler", "Off-topic filler"),
+    ("music_offtopic", "Non-music parts of music videos"),
+];
+
+const DEFAULT_SPONSOR_CATEGORIES: &str = "sponsor";
+
+/// Checks the chosen categories and returns them in a fixed order without duplicates.
+pub fn normalize_sponsor_categories(raw: &str) -> Result<String, String> {
+    let chosen: HashSet<&str> = raw.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
+    if let Some(unknown) = chosen
+        .iter()
+        .find(|c| !SPONSOR_CATEGORIES.iter().any(|(id, _)| id == *c))
+    {
+        return Err(format!("Unknown SponsorBlock category: {unknown}."));
+    }
+    if chosen.is_empty() {
+        return Err("Choose at least one kind of segment to remove.".to_string());
+    }
+    let ordered: Vec<&str> = SPONSOR_CATEGORIES
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| chosen.contains(id))
+        .collect();
+    Ok(ordered.join(","))
+}
+
+/// Where the IDs of finished downloads are kept. Audio and video are separate, so having the
+/// video does not stop you from downloading its audio later.
+pub fn archive_file(data_dir: &Path, audio: bool) -> PathBuf {
+    data_dir.join(if audio { "downloaded-audio.txt" } else { "downloaded-video.txt" })
 }
 
 impl Default for DownloadSettings {
@@ -78,6 +131,10 @@ impl Default for DownloadSettings {
             shell: "powershell".to_string(),
             exec_mode: "yt-dlp".to_string(),
             youtube_support: true,
+            sponsor_categories: DEFAULT_SPONSOR_CATEGORIES.to_string(),
+            split_chapters: false,
+            skip_downloaded: false,
+            extra_args: String::new(),
         }
     }
 }
@@ -185,6 +242,8 @@ impl DownloadSettings {
         if !matches!(self.exec_mode.as_str(), "yt-dlp" | "python") {
             self.exec_mode = "yt-dlp".to_string();
         }
+        self.sponsor_categories = normalize_sponsor_categories(&self.sponsor_categories)
+            .unwrap_or_else(|_| DEFAULT_SPONSOR_CATEGORIES.to_string());
     }
 
     pub fn is_lossless_audio(&self) -> bool {
@@ -694,10 +753,20 @@ pub fn build_preview(settings: &DownloadSettings, raw_urls: &str) -> CommandPrev
         }
     }
     if settings.sponsorblock {
+        match normalize_sponsor_categories(&settings.sponsor_categories) {
+            Ok(categories) => add(
+                "--sponsorblock-remove",
+                Some(categories),
+                "Remove these kinds of segments, as marked by SponsorBlock users.",
+            ),
+            Err(err) => errors.push(err),
+        }
+    }
+    if settings.split_chapters {
         add(
-            "--sponsorblock-remove",
-            Some("sponsor".to_string()),
-            "Remove segments marked as sponsored.",
+            "--split-chapters",
+            None,
+            "Also save every chapter as its own file.",
         );
     }
 
@@ -749,6 +818,16 @@ pub fn build_preview(settings: &DownloadSettings, raw_urls: &str) -> CommandPrev
         );
     }
 
+    let clipping = !start.is_empty() || !end.is_empty();
+    if settings.skip_downloaded && !clipping {
+        let file = archive_file(&crate::config::data_dir(), audio);
+        add(
+            "--download-archive",
+            Some(file.to_string_lossy().into_owned()),
+            "Skip anything you already downloaded, and remember what gets downloaded now.",
+        );
+    }
+
     let has_youtube = urls.iter().any(|u| is_youtube_url(u));
     if has_youtube && (!start.is_empty() || !end.is_empty()) {
         add(
@@ -763,6 +842,23 @@ pub fn build_preview(settings: &DownloadSettings, raw_urls: &str) -> CommandPrev
             Some("ejs:github".to_string()),
             "Allow yt-dlp to obtain the official YouTube challenge-solver scripts from GitHub.",
         );
+    }
+
+    match extra_args::parse(&settings.extra_args) {
+        Ok(extra) => {
+            if !extra.is_empty() {
+                breakdown.push(FlagItem {
+                    flag: extra.join(" "),
+                    value: None,
+                    desc: "Your extra options.".to_string(),
+                });
+                args.extend(extra);
+            }
+        }
+        Err(err) => {
+            errors.push(err);
+            invalid_fields.insert("extraArgs".to_string());
+        }
     }
 
     args.push("--".to_string());
@@ -838,6 +934,9 @@ pub struct ValidatedJobSpec {
     pub clip_requested: bool,
     pub clip_duration_seconds: Option<f64>,
     pub cookies_txt: Option<String>,
+    pub audio_only: bool,
+    /// Skip items recorded in the download archive, and record new ones.
+    pub skip_downloaded: bool,
 }
 
 fn json_text(data: &Map<String, Value>, name: &str, default: &str, limit: usize) -> Result<String, String> {
@@ -1002,8 +1101,12 @@ pub fn build_execution_spec(data: &Map<String, Value>) -> Result<ValidatedJobSpe
     }
 
     if json_bool(data, "sponsorblock", false)? {
+        let categories = json_text(data, "sponsorCategories", DEFAULT_SPONSOR_CATEGORIES, 256)?;
         args.push("--sponsorblock-remove".into());
-        args.push("sponsor".into());
+        args.push(normalize_sponsor_categories(&categories)?);
+    }
+    if json_bool(data, "splitChapters", false)? {
+        args.push("--split-chapters".into());
     }
 
     let start = json_text(data, "clipStart", "", 4096)?;
@@ -1083,6 +1186,13 @@ pub fn build_execution_spec(data: &Map<String, Value>) -> Result<ValidatedJobSpe
         args.push("ejs:github".into());
     }
 
+    args.extend(extra_args::parse(&json_text(data, "extraArgs", "", 2048)?)?);
+
+    // A clip is only part of a video, so it must not count as having downloaded it.
+    let skip_downloaded = json_bool(data, "skipDownloaded", false)?
+        && !json_bool(data, "forceDownload", false)?
+        && !clip_requested;
+
     args.push("--".into());
     args.extend(clean_urls);
 
@@ -1092,6 +1202,8 @@ pub fn build_execution_spec(data: &Map<String, Value>) -> Result<ValidatedJobSpe
         clip_requested,
         clip_duration_seconds,
         cookies_txt,
+        audio_only: mode == "audio-only",
+        skip_downloaded,
     })
 }
 
@@ -1123,6 +1235,42 @@ mod tests {
         assert_eq!(normalize_directory(r#""C:\Videos\""#).unwrap(), r"C:\Videos");
         assert_eq!(normalize_directory(r"C:\").unwrap(), "C:/");
         assert!(normalize_directory("C:relative").is_err());
+    }
+
+    fn spec_for(settings: &DownloadSettings) -> Result<ValidatedJobSpec, String> {
+        build_execution_spec(&build_payload_from_gui(settings, &["https://example.com/v".into()]))
+    }
+
+    #[test]
+    fn sponsor_categories_are_checked_and_ordered() {
+        assert_eq!(normalize_sponsor_categories(" outro,sponsor,outro ").unwrap(), "sponsor,outro");
+        assert!(normalize_sponsor_categories("sponsor,--exec").is_err());
+        assert!(normalize_sponsor_categories("").is_err());
+        // Settings saved before this option existed keep removing sponsors only.
+        let old = serde_json::from_str::<Map<String, Value>>(r#"{"sponsorblock":true}"#).unwrap();
+        assert_eq!(DownloadSettings::from_json_map(&old).sponsor_categories, "sponsor");
+    }
+
+    #[test]
+    fn extra_options_go_before_the_links() {
+        let settings = DownloadSettings { extra_args: "-N 4".into(), split_chapters: true, ..Default::default() };
+        let args = spec_for(&settings).unwrap().args;
+        let at = |x: &str| args.iter().position(|a| a == x).unwrap();
+        assert!(at("-N") < at("--") && at("--split-chapters") < at("--"));
+        let preview = build_preview(&settings, "https://example.com/v");
+        assert!(preview.errors.is_empty() && preview.command_text.contains("-N"));
+
+        let bad = DownloadSettings { extra_args: "--exec calc".into(), ..Default::default() };
+        assert!(spec_for(&bad).is_err());
+        assert!(build_preview(&bad, "https://example.com/v").invalid_fields.contains("extraArgs"));
+    }
+
+    #[test]
+    fn clips_never_count_as_downloaded() {
+        let mut settings = DownloadSettings { skip_downloaded: true, ..Default::default() };
+        assert!(spec_for(&settings).unwrap().skip_downloaded);
+        settings.clip_end = "10".into();
+        assert!(!spec_for(&settings).unwrap().skip_downloaded);
     }
 
     #[test]

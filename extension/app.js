@@ -1,8 +1,15 @@
 (() => {
   'use strict';
 
-  const NATIVE_HOST = 'com.ytdlp.studio';
-  const STORAGE_KEY = 'ytdlp-studio-ext-v4';
+  const {
+    DEFAULT_DOWNLOAD_SETTINGS,
+    SPONSOR_CATEGORIES,
+    STORAGE_KEY,
+    buildPayloadWithCookies,
+    exportCookiesForUrls,
+    sanitizeDownloadSettings,
+    usesExtensionCookies,
+  } = StudioShared;
   const SAMPLE_URL = 'https://www.youtube.com/watch?v=aqz-KE-bpKQ';
 
   const THEMES = [
@@ -20,31 +27,6 @@
     { id: 'cards', label: 'Cards' },
   ];
 
-  const DEFAULT_DOWNLOAD_SETTINGS = {
-    downloadMode: 'video-audio',
-    playlistMode: 'no-playlist',
-    playlistItems: '',
-    resolution: 'best',
-    videoContainer: 'default',
-    compatible: false,
-    audioFormat: 'mp3',
-    audioQuality: 'default',
-    directory: '',
-    outputTemplate: '',
-    thumbnail: false,
-    metadata: false,
-    chapters: false,
-    subtitles: false,
-    sponsorblock: false,
-    subtitleLang: 'en.*,en',
-    clipStart: '',
-    clipEnd: '',
-    cookiesBrowser: 'none',
-    shell: 'powershell',
-    execMode: 'yt-dlp',
-    youtubeSupport: true,
-  };
-
   const DEFAULT_APP_SETTINGS = {
     theme: 'emerald',
     fontSize: 13.0,
@@ -56,6 +38,9 @@
     autoStartQueue: false,
     autoSwitchToActive: false,
     keepRunningInBackground: true,
+    notifications: true,
+    speedLimitMb: 0,
+    autoRetries: 2,
   };
 
   const state = {
@@ -98,6 +83,9 @@
     advancedOpen: false,
     flagsOpen: false,
     finishedFilter: 'all',
+    finishedSearch: '',
+    finishedSort: 'newest',
+    presets: [],
     expandedLogs: new Set(),
     editingQueueId: null,
     editDraft: null,
@@ -260,81 +248,19 @@
   }
 
   // ---------- API & Native Messaging ----------
-  function apiBase() {
-    return `http://127.0.0.1:${state.port}`;
+  function apiRequest(method, path, body, opts) {
+    return StudioShared.apiRequest({ key: state.key, port: state.port }, method, path, body, opts);
   }
 
-  async function apiRequest(method, path, body, opts = {}) {
-    const headers = {};
-    if (state.key) headers['X-YTDLP-Token'] = state.key;
-    let payload;
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      payload = JSON.stringify(body);
-    }
-    const resp = await fetch(apiBase() + path, {
-      method,
-      headers,
-      body: payload,
-      keepalive: !!opts.keepalive,
+  async function connectNativeHost() {
+    const res = await StudioShared.connectNativeHost();
+    state.nativeError = res.error || '';
+    if (!res.key) return null;
+    state.nativePort = res.nativePort;
+    res.nativePort.onDisconnect.addListener(() => {
+      state.nativePort = null;
     });
-    let data = {};
-    try {
-      data = await resp.json();
-    } catch (_) {}
-    if (!resp.ok) {
-      const err = new Error(data.error || `Request failed (${resp.status})`);
-      err.status = resp.status;
-      err.data = data;
-      throw err;
-    }
-    return data;
-  }
-
-  function connectNativeHost() {
-    return new Promise((resolve) => {
-      if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.connectNative) {
-        resolve(null);
-        return;
-      }
-      let settled = false;
-      const done = (val) => {
-        if (settled) return;
-        settled = true;
-        resolve(val);
-      };
-      const timer = setTimeout(() => {
-        state.nativeError = 'Timed out waiting for background host.';
-        done(null);
-      }, 8500);
-      try {
-        const port = chrome.runtime.connectNative(NATIVE_HOST);
-        state.nativePort = port;
-        port.onMessage.addListener((msg) => {
-          clearTimeout(timer);
-          if (msg && msg.ok && msg.key) {
-            state.nativeError = '';
-            done({ key: msg.key, port: Number(msg.port) || 9876, managed: true });
-          } else {
-            state.nativeError = (msg && msg.error) || 'Native host rejected connection.';
-            done(null);
-          }
-        });
-        port.onDisconnect.addListener(() => {
-          clearTimeout(timer);
-          const lastErr = chrome.runtime && chrome.runtime.lastError;
-          if (lastErr && lastErr.message) {
-            state.nativeError = lastErr.message;
-          }
-          state.nativePort = null;
-          done(null);
-        });
-        port.postMessage({ type: 'connect' });
-      } catch (_) {
-        clearTimeout(timer);
-        done(null);
-      }
-    });
+    return res;
   }
 
   function updateConnectionUi(statusText, online) {
@@ -439,6 +365,11 @@
       renderCommandPreview();
       persistLocalSnapshot();
     } catch (_) {}
+
+    try {
+      state.presets = (await apiRequest('GET', '/presets')).presets;
+      renderUserPresets();
+    } catch (_) {}
   }
 
   function scheduleSavePreferences() {
@@ -478,6 +409,10 @@
     out.maxConcurrentProcessing = Math.min(16, Math.max(1, Math.round(Number(out.maxConcurrentProcessing) || 2)));
     out.autoSwitchToActive = !!out.autoSwitchToActive;
     out.keepRunningInBackground = out.keepRunningInBackground !== false;
+    out.notifications = out.notifications !== false;
+    out.speedLimitMb = Math.min(1000, Math.max(0, Number(out.speedLimitMb) || 0));
+    const retries = Math.round(Number(out.autoRetries));
+    out.autoRetries = Number.isFinite(retries) ? Math.min(5, Math.max(0, retries)) : DEFAULT_APP_SETTINGS.autoRetries;
     return out;
   }
 
@@ -567,6 +502,9 @@
 
     if ($('set-auto-switch')) $('set-auto-switch').checked = state.app.autoSwitchToActive;
     if ($('set-keep-bg')) $('set-keep-bg').checked = state.app.keepRunningInBackground;
+    if ($('set-notifications')) $('set-notifications').checked = state.app.notifications;
+    if ($('set-speed-limit') && document.activeElement !== $('set-speed-limit')) $('set-speed-limit').value = String(state.app.speedLimitMb);
+    if ($('set-auto-retries') && document.activeElement !== $('set-auto-retries')) $('set-auto-retries').value = String(state.app.autoRetries);
   }
 
   function renderViewSwitchers() {
@@ -616,27 +554,6 @@
   }
 
   // ---------- URL Parsing, Validation & Command Builder ----------
-  function sanitizeDownloadSettings(raw) {
-    const s = { ...DEFAULT_DOWNLOAD_SETTINGS, ...(raw || {}) };
-    if (!['video-audio', 'video-only', 'audio-only'].includes(s.downloadMode)) s.downloadMode = 'video-audio';
-    if (!['no-playlist', 'yes-playlist', 'default'].includes(s.playlistMode)) s.playlistMode = 'no-playlist';
-    if (!['best', '2160', '1440', '1080', '720', '480', '360'].includes(s.resolution)) s.resolution = 'best';
-    if (!['default', 'mp4', 'mkv', 'webm'].includes(s.videoContainer)) s.videoContainer = 'default';
-    if (!['mp3', 'm4a', 'opus', 'flac', 'wav', 'aac', 'vorbis', 'alac', 'best'].includes(s.audioFormat)) s.audioFormat = 'mp3';
-    if (!['default', '0', '320K', '192K', '128K'].includes(s.audioQuality)) s.audioQuality = 'default';
-    if (!['none', 'extension', 'chrome', 'edge', 'firefox', 'brave'].includes(s.cookiesBrowser)) s.cookiesBrowser = 'none';
-    if (!['powershell', 'cmd'].includes(s.shell)) s.shell = 'powershell';
-    if (!['yt-dlp', 'python'].includes(s.execMode)) s.execMode = 'yt-dlp';
-    s.compatible = !!s.compatible;
-    s.thumbnail = !!s.thumbnail;
-    s.metadata = !!s.metadata;
-    s.chapters = !!s.chapters;
-    s.subtitles = !!s.subtitles;
-    s.sponsorblock = !!s.sponsorblock;
-    s.youtubeSupport = s.youtubeSupport !== false;
-    return s;
-  }
-
   function parseUrls(rawText) {
     const lines = String(rawText || '')
       .split(/\r?\n/)
@@ -717,6 +634,13 @@
     return '"' + arg.replace(/%/g, '%%').replace(/"/g, '\\"') + '"';
   }
 
+  // Splits on spaces, keeping quoted text together. Returns null if a quote is not closed.
+  function splitArgs(text) {
+    const tokens = text.match(/(?:[^\s"']|"[^"]*"|'[^']*')+|["']/g) || [];
+    if (tokens.some((t) => t === '"' || t === "'")) return null;
+    return tokens.map((t) => t.replace(/"([^"]*)"|'([^']*)'/g, (_, a, b) => a ?? b));
+  }
+
   function buildCommandPreview(settings, rawUrls) {
     const { valid, invalid } = parseUrls(rawUrls);
     const errors = [];
@@ -791,7 +715,8 @@
       addFlag('--embed-subs', null, 'Download and embed subtitles');
       if (settings.subtitleLang.trim()) addFlag('--sub-langs', settings.subtitleLang.trim(), 'Subtitle language filter');
     }
-    if (settings.sponsorblock) addFlag('--sponsorblock-remove', 'default', 'Remove sponsored segments automatically');
+    if (settings.sponsorblock) addFlag('--sponsorblock-remove', settings.sponsorCategories, 'Remove these kinds of segments, as marked by SponsorBlock users');
+    if (settings.splitChapters) addFlag('--split-chapters', null, 'Also save every chapter as its own file');
     if (clipStart || clipEnd) {
       addFlag('--download-sections', `*${clipStart || '0'}-${clipEnd || 'inf'}`, 'Download only the selected time range');
       addFlag('--force-keyframes-at-cuts', null, 'Ensure frame-accurate clip cuts');
@@ -801,8 +726,21 @@
     } else if (settings.cookiesBrowser !== 'none') {
       addFlag('--cookies-from-browser', settings.cookiesBrowser, `Authenticate using ${settings.cookiesBrowser} cookies`);
     }
+    if (settings.skipDownloaded && !clipStart && !clipEnd) {
+      const list = settings.downloadMode === 'audio-only' ? 'downloaded-audio.txt' : 'downloaded-video.txt';
+      addFlag('--download-archive', list, 'Skip anything you already downloaded, and remember what gets downloaded now');
+    }
     if (settings.youtubeSupport) {
       addFlag('--remote-components', 'ejs:github', 'Enable YouTube JS challenge solver');
+    }
+
+    const extra = splitArgs(settings.extraArgs);
+    if (!extra) {
+      errors.push('Extra options: a quote is not closed.');
+      invalidFields.add('extraArgs');
+    } else if (extra.length) {
+      args.push(...extra);
+      breakdown.push({ flag: extra.join(' '), value: null, desc: 'Your extra options' });
     }
 
     const prefix = settings.execMode === 'python' ? ['python', '-m', 'yt_dlp'] : ['yt-dlp'];
@@ -814,112 +752,31 @@
     return { valid, invalid, errors, invalidFields, breakdown, commandText, normalizedDir: dirRes.ok ? dirRes.value : '' };
   }
 
-  function buildPayload(settings, urls) {
-    return {
-      ...settings,
-      urls,
-    };
-  }
-
-  function queryChromeCookies(details) {
-    return new Promise((resolve) => {
-      try {
-        if (typeof chrome === 'undefined' || !chrome.cookies || !chrome.cookies.getAll) {
-          resolve([]);
-          return;
-        }
-        chrome.cookies.getAll(details, (list) => {
-          if (chrome.runtime && chrome.runtime.lastError) {
-            resolve([]);
-            return;
-          }
-          resolve(Array.isArray(list) ? list : []);
-        });
-      } catch (_) {
-        resolve([]);
-      }
-    });
-  }
-
-  // The site a host belongs to, for the cookies of its other subdomains. Browsers refuse cookies for shared endings
-  // such as co.uk, so the shortest domain that has one is the site itself. Cutting the name to two parts is not safe.
-  function siteOf(host, cookies) {
-    const parents = cookies
-      .map((c) => String(c?.domain || '').replace(/^\./, '').toLowerCase())
-      .filter((domain) => domain && (host === domain || host.endsWith(`.${domain}`)));
-    return parents.sort((a, b) => a.length - b.length)[0] || host;
-  }
-
-  async function exportCookiesForUrls(urls) {
-    if (typeof chrome === 'undefined' || !chrome.cookies || !chrome.cookies.getAll) return '';
-    const seen = new Map();
-    const queries = [];
-    const originsQueried = new Set();
-    const domainsQueried = new Set();
-
-    for (const rawUrl of urls || []) {
-      try {
-        const u = new URL(rawUrl);
-        const host = u.hostname.toLowerCase();
-        if (!originsQueried.has(u.origin)) {
-          originsQueried.add(u.origin);
-          const own = await queryChromeCookies({ url: rawUrl });
-          queries.push(own);
-          const site = siteOf(host, own);
-          if (site && !domainsQueried.has(site)) {
-            domainsQueried.add(site);
-            queries.push(queryChromeCookies({ domain: site }));
-          }
-        }
-        if (host.includes('youtube.com') || host === 'youtu.be') {
-          if (!domainsQueried.has('youtube.com')) {
-            domainsQueried.add('youtube.com');
-            queries.push(queryChromeCookies({ domain: 'youtube.com' }));
-          }
-          if (!domainsQueried.has('google.com')) {
-            domainsQueried.add('google.com');
-            queries.push(queryChromeCookies({ domain: 'google.com' }));
-          }
-        }
-      } catch (_) {}
-    }
-
-    const batches = await Promise.all(queries);
-    for (const list of batches) {
-      for (const c of list) {
-        if (!c || !c.domain || !c.name) continue;
-        const key = `${c.domain}|${c.path || '/'}|${c.name}`;
-        seen.set(key, c);
-      }
-    }
-    if (seen.size === 0) return '';
-
-    const lines = ['# Netscape HTTP Cookie File'];
-    for (const c of seen.values()) {
-      const domain = c.domain.startsWith('.') ? c.domain : (c.hostOnly ? c.domain : `.${c.domain}`);
-      const includeSub = domain.startsWith('.') ? 'TRUE' : 'FALSE';
-      const path = c.path || '/';
-      const secure = c.secure ? 'TRUE' : 'FALSE';
-      const expiry = c.expirationDate ? Math.floor(c.expirationDate) : 0;
-      const name = String(c.name).replace(/[\t\r\n]/g, '');
-      const value = String(c.value || '').replace(/[\t\r\n]/g, '');
-      lines.push(`${domain}\t${includeSub}\t${path}\t${secure}\t${expiry}\t${name}\t${value}`);
-    }
-    return lines.join('\n') + '\n';
-  }
-
-  async function buildPayloadWithCookies(settings, urls) {
-    const payload = buildPayload(settings, urls);
-    if (['extension', 'chrome', 'edge'].includes(settings.cookiesBrowser)) {
-      const txt = await exportCookiesForUrls(urls);
-      if (txt) {
-        payload.cookiesTxt = txt;
-      }
-    }
-    return payload;
-  }
-
   // ---------- Downloader Tab Sync ----------
+  function renderSponsorCategories() {
+    const box = $('sponsor-categories');
+    if (!box) return;
+    clearNode(box);
+    box.hidden = !state.dl.sponsorblock;
+    const chosen = state.dl.sponsorCategories.split(',');
+    for (const [id, label] of SPONSOR_CATEGORIES) {
+      const on = chosen.includes(id);
+      const input = el('input', {
+        type: 'checkbox',
+        checked: on,
+        disabled: on && chosen.length === 1,
+        onChange: () => {
+          const next = on ? chosen.filter((c) => c !== id) : [...chosen, id];
+          state.dl = sanitizeDownloadSettings({ ...state.dl, sponsorCategories: next.join(',') });
+          renderSponsorCategories();
+          renderCommandPreview();
+          scheduleSavePreferences();
+        },
+      });
+      box.appendChild(el('label', { className: 'check-row' }, input, el('span', null, label)));
+    }
+  }
+
   function syncDownloaderControlsFromState() {
     const s = state.dl;
     if ($('urls') && document.activeElement !== $('urls')) $('urls').value = state.urlsText;
@@ -941,6 +798,10 @@
     if ($('chapters')) $('chapters').checked = s.chapters;
     if ($('subtitles')) $('subtitles').checked = s.subtitles;
     if ($('sponsorblock')) $('sponsorblock').checked = s.sponsorblock;
+    renderSponsorCategories();
+    if ($('splitChapters')) $('splitChapters').checked = s.splitChapters;
+    if ($('skipDownloaded')) $('skipDownloaded').checked = s.skipDownloaded;
+    if ($('extraArgs') && document.activeElement !== $('extraArgs')) $('extraArgs').value = s.extraArgs;
     if ($('subtitleLang')) $('subtitleLang').value = s.subtitleLang;
     if ($('clipStart')) $('clipStart').value = s.clipStart;
     if ($('clipEnd')) $('clipEnd').value = s.clipEnd;
@@ -1340,7 +1201,7 @@
       }
     }
 
-    ['urls', 'directory', 'clipStart', 'clipEnd'].forEach((id) => {
+    ['urls', 'directory', 'clipStart', 'clipEnd', 'extraArgs'].forEach((id) => {
       const input = $(id);
       if (input) input.classList.toggle('invalid', prev.invalidFields.has(id));
     });
@@ -1374,6 +1235,45 @@
     if ($('start-download')) $('start-download').disabled = !canRun;
     if ($('add-to-queue')) $('add-to-queue').disabled = !canRun;
     return prev;
+  }
+
+  // ---------- The User's Own Presets (shared with the desktop app) ----------
+  function renderUserPresets() {
+    const row = $('user-preset-row');
+    if (!row) return;
+    clearNode(row);
+    for (const preset of state.presets) {
+      row.appendChild(
+        el(
+          'span',
+          { className: 'user-preset' },
+          el('button', { type: 'button', className: 'preset-btn', onClick: () => applyUserPreset(preset) }, preset.name),
+          el('button', { type: 'button', className: 'link-btn', title: `Delete "${preset.name}"`, 'aria-label': `Delete preset ${preset.name}`, onClick: () => changePresets('/presets/delete', { name: preset.name }, `Deleted "${preset.name}".`) }, '×')
+        )
+      );
+    }
+  }
+
+  async function changePresets(path, body, message) {
+    try {
+      state.presets = (await apiRequest('POST', path, body)).presets;
+      renderUserPresets();
+      showToast(message);
+      return true;
+    } catch (e) {
+      showToast(e.message);
+      return false;
+    }
+  }
+
+  function applyUserPreset(preset) {
+    // These belong to the current link rather than to the preset.
+    const { clipStart, clipEnd, playlistItems } = state.dl;
+    state.dl = sanitizeDownloadSettings({ ...preset.settings, clipStart, clipEnd, playlistItems });
+    syncDownloaderControlsFromState();
+    renderCommandPreview();
+    scheduleSavePreferences();
+    showToast(`Applied "${preset.name}".`);
   }
 
   function applyPreset(presetId) {
@@ -1505,6 +1405,7 @@
       updateTabBadges();
       renderBottomBar();
       renderCommandPreview();
+      renderYtDlpUpdate();
       if (state.tab === 'queue' || forceRender) renderQueueTab(forceRender);
       if (state.tab === 'active' || forceRender) renderActiveTab(forceRender);
       if (state.tab === 'finished' || forceRender) renderFinishedTab(forceRender);
@@ -1632,6 +1533,20 @@
     return 'Working…';
   }
 
+  // Runs a job again. Null if there is no reason to. Same rules as JobSnapshot::retry_label in src/runner.rs.
+  function retryButton(job) {
+    const label =
+      job.status === 'cancelled' ? 'Resume'
+      : job.status === 'error' ? 'Redownload'
+      : job.skipped ? 'Download anyway'
+      : null;
+    return label && el('button', { type: 'button', className: 'btn sm', onClick: () => retryJobWithConflictCheck(job) }, label);
+  }
+
+  function errorHint(job) {
+    return job.error_hint ? el('div', { className: 'job-hint' }, job.error_hint) : null;
+  }
+
   function formatJobCard(job, isFinishedTab) {
     const logsOpen = state.expandedLogs.has(job.job_id);
     const logsCount = Array.isArray(job.logs) ? job.logs.length : 0;
@@ -1655,17 +1570,7 @@
         actionNodes.push(el('button', { type: 'button', className: 'btn accent-outline sm', onClick: () => openJobFile(job.job_id) }, 'Open File'));
       }
       actionNodes.push(el('button', { type: 'button', className: 'btn sm', onClick: () => openJobFolder(job.job_id) }, 'Folder'));
-      actionNodes.push(
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn sm',
-            onClick: () => retryJobWithConflictCheck(job),
-          },
-          job.status === 'cancelled' ? 'Resume' : 'Redownload'
-        )
-      );
+      actionNodes.push(retryButton(job));
       actionNodes.push(el('button', { type: 'button', className: 'btn danger sm', onClick: () => deleteJobFile(job.job_id) }, 'Delete File'));
       actionNodes.push(el('button', { type: 'button', className: 'btn quiet sm', onClick: () => dismissJob(job.job_id) }, 'Dismiss'));
     }
@@ -1698,6 +1603,7 @@
         el('span', { style: { fontSize: '11px', color: statusColorVar(job.status), fontWeight: '600' } }, job.phase_label || ''),
         el('span', { style: { fontFamily: 'var(--mono)', fontSize: '11px', fontWeight: '700', color: statusColorVar(job.status) } }, percentText(job))
       ),
+      errorHint(job),
       makeStageStepper(job),
       makeProgressBar(job),
       el(
@@ -1757,7 +1663,7 @@
       if (job.status === 'finished' && job.output_path) {
         actions.push(el('button', { type: 'button', className: 'btn accent-outline sm', onClick: () => openJobFile(job.job_id) }, 'Open'));
       }
-      actions.push(el('button', { type: 'button', className: 'btn sm', onClick: () => retryJobWithConflictCheck(job) }, job.status === 'cancelled' ? 'Resume' : 'Retry'));
+      actions.push(retryButton(job));
       actions.push(el('button', { type: 'button', className: 'btn danger sm', onClick: () => deleteJobFile(job.job_id) }, 'Delete'));
       actions.push(el('button', { type: 'button', className: 'btn quiet sm', onClick: () => dismissJob(job.job_id) }, '×'));
     }
@@ -1773,6 +1679,7 @@
       ),
       el('div', { className: 'list-title', title: job.title, style: { marginBottom: '2px' } }, job.title),
       el('div', { className: 'list-sub', style: { marginBottom: '7px' } }, job.phase_label || job.format_summary),
+      errorHint(job),
       makeProgressBar(job, true),
       el(
         'div',
@@ -1792,7 +1699,7 @@
         actions.push(el('button', { type: 'button', className: 'btn accent-outline sm', onClick: () => openJobFile(job.job_id) }, 'Open'));
       }
       actions.push(el('button', { type: 'button', className: 'btn sm', onClick: () => openJobFolder(job.job_id) }, 'Folder'));
-      actions.push(el('button', { type: 'button', className: 'btn sm', onClick: () => retryJobWithConflictCheck(job) }, job.status === 'cancelled' ? 'Resume' : 'Retry'));
+      actions.push(retryButton(job));
       actions.push(el('button', { type: 'button', className: 'btn danger sm', onClick: () => deleteJobFile(job.job_id) }, 'Del'));
       actions.push(el('button', { type: 'button', className: 'btn quiet sm', onClick: () => dismissJob(job.job_id) }, '×'));
     }
@@ -1805,7 +1712,8 @@
         'div',
         { className: 'list-main' },
         el('div', { className: 'list-title', title: job.title }, job.title),
-        el('div', { className: 'list-sub' }, `${job.phase_label || ''} · ${job.speed || '—'} · ${job.size || '—'}`)
+        el('div', { className: 'list-sub' }, `${job.phase_label || ''} · ${job.speed || '—'} · ${job.size || '—'}`),
+        errorHint(job)
       ),
       el('div', { style: { width: '90px', flexShrink: 0 } }, makeProgressBar(job, true)),
       el('span', { style: { fontFamily: 'var(--mono)', fontSize: '10.5px', width: '48px', textAlign: 'right', color: statusColorVar(job.status) } }, percentText(job)),
@@ -1833,7 +1741,7 @@
         if (job.status === 'finished' && job.output_path) {
           actions.push(el('button', { type: 'button', className: 'btn accent-outline sm', onClick: () => openJobFile(job.job_id) }, 'Open'));
         }
-        actions.push(el('button', { type: 'button', className: 'btn sm', onClick: () => retryJobWithConflictCheck(job) }, job.status === 'cancelled' ? 'Resume' : 'Retry'));
+        actions.push(retryButton(job));
         actions.push(el('button', { type: 'button', className: 'btn danger sm', onClick: () => deleteJobFile(job.job_id) }, 'Del'));
       }
       tbl.appendChild(
@@ -1841,7 +1749,7 @@
           'div',
           { className: 'compact-row' },
           el('span', { className: statusPillClass(job.status), style: { width: '74px', justifyContent: 'center' } }, statusLabel(job.status)),
-          el('span', { className: 'compact-title', title: job.title }, job.title),
+          el('span', { className: 'compact-title', title: [job.title, job.error_hint].filter(Boolean).join('\n') }, job.title),
           el('span', { style: { fontFamily: 'var(--mono)', fontSize: '10.5px', width: '56px', textAlign: 'right', color: statusColorVar(job.status) } }, percentText(job)),
           el('div', { className: 'list-right', style: { width: '135px', justifyContent: 'flex-end' } }, ...actions)
         )
@@ -2174,7 +2082,7 @@
                   { className: 'playlist-sub-row-left' },
                   el('span', { className: 'dot', style: { color: statusColorVar(job.status) } }),
                   job.playlist_index ? el('span', { className: 'playlist-idx' }, `#${job.playlist_index}`) : null,
-                  el('span', { className: 'playlist-sub-title', title: job.title }, job.title)
+                  el('span', { className: 'playlist-sub-title', title: [job.title, job.error_hint].filter(Boolean).join('\n') }, job.title)
                 ),
                 el(
                   'div',
@@ -2183,9 +2091,7 @@
                   el('span', { className: statusPillClass(job.status) }, stLbl),
                   job.status === 'finished' && job.output_path
                     ? el('button', { type: 'button', className: 'btn accent-outline sm', onClick: () => openJobFile(job.job_id) }, 'Open File')
-                    : job.status !== 'finished'
-                      ? el('button', { type: 'button', className: 'btn sm', onClick: () => retryJobWithConflictCheck(job) }, job.status === 'cancelled' ? 'Resume' : 'Retry')
-                      : null,
+                    : retryButton(job),
                   el('button', { type: 'button', className: 'btn danger sm', onClick: () => deleteJobFile(job.job_id) }, 'Delete'),
                   el('button', { type: 'button', className: 'btn quiet sm', onClick: () => dismissJob(job.job_id) }, '×')
                 )
@@ -2194,6 +2100,11 @@
           )
         : null
     );
+  }
+
+  function jobMatches(job, words) {
+    const text = [job.title, job.playlist_title || '', ...job.urls, job.directory].join(' ').toLowerCase();
+    return words.every((word) => text.includes(word));
   }
 
   function renderFinishedTab(force = false) {
@@ -2229,7 +2140,7 @@
     }
     if ($('clear-finished-btn')) $('clear-finished-btn').disabled = allFinished.length === 0;
 
-    const visible =
+    const byStatus =
       state.finishedFilter === 'completed'
         ? completed
         : state.finishedFilter === 'failed'
@@ -2237,6 +2148,14 @@
         : state.finishedFilter === 'stopped'
         ? stopped
         : allFinished;
+    const words = state.finishedSearch.toLowerCase().split(/\s+/).filter(Boolean);
+    const visible = byStatus.filter((job) => jobMatches(job, words));
+    // The server lists the newest first.
+    if (state.finishedSort === 'oldest') visible.reverse();
+    if (state.finishedSort === 'title') visible.sort((a, b) => a.title.localeCompare(b.title));
+    // These act on the whole list, which would be surprising while a search hides part of it.
+    if ($('finished-bulk')) $('finished-bulk').hidden = words.length > 0;
+    if ($('clear-finished-btn')) $('clear-finished-btn').hidden = words.length > 0;
 
     if ($('delete-filtered-btn')) {
       $('delete-filtered-btn').disabled = visible.length === 0;
@@ -2249,6 +2168,7 @@
     const sig = JSON.stringify({
       v: state.app.viewMode,
       f: state.finishedFilter,
+      s: [words, state.finishedSort],
       exp: [...state.expandedLogs],
       col: [...state.collapsedPlaylists],
       jobs: visible.map((j) => [j.job_id, j.playlist_id, j.status, j.output_path, j.logs ? j.logs.length : 0]),
@@ -2265,7 +2185,7 @@
         el(
           'div',
           { className: 'card empty-state' },
-          el('h3', null, allFinished.length ? `No ${state.finishedFilter} downloads` : 'No finished downloads yet'),
+          el('h3', null, words.length ? 'Nothing matches your search' : allFinished.length ? `No ${state.finishedFilter} downloads` : 'No finished downloads yet'),
           el('p', null, 'Completed, failed, and stopped downloads appear here with Open File, Resume, Redownload, and Delete File controls.')
         )
       );
@@ -2553,7 +2473,9 @@
           makeCheck('thumbnail', 'Thumbnail'),
           makeCheck('metadata', 'Metadata'),
           makeCheck('subtitles', 'Subtitles'),
-          makeCheck('sponsorblock', 'SponsorBlock')
+          makeCheck('sponsorblock', 'SponsorBlock'),
+          makeCheck('splitChapters', 'Split chapters'),
+          makeCheck('skipDownloaded', 'Skip downloaded')
         )
       ),
       el(
@@ -2604,6 +2526,17 @@
     );
   }
 
+  // When an item starts by itself, and why it is waiting.
+  function waitingNote(item) {
+    const parts = [];
+    if (item.start_at) {
+      const at = new Date(item.start_at * 1000);
+      parts.push(`Starts ${at.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}`);
+    }
+    if (item.note) parts.push(item.note);
+    return parts.length ? el('div', { className: 'job-hint' }, parts.join(' · ')) : null;
+  }
+
   function renderQueueTab(force = false) {
     const queue = state.server.queue || [];
     const running = !!state.server.queue_running;
@@ -2630,7 +2563,7 @@
       v: state.app.viewMode,
       ed: state.editingQueueId,
       col: [...state.collapsedPlaylists],
-      q: queue.map((i) => [i.id, i.playlist_id, i.title, i.format_summary, i.directory]),
+      q: queue.map((i) => [i.id, i.playlist_id, i.title, i.format_summary, i.directory, i.start_at, i.note]),
     });
     if (!force && sig === state.lastQueueSig) return;
     state.lastQueueSig = sig;
@@ -2723,7 +2656,8 @@
                         'div',
                         { className: 'playlist-sub-row-left' },
                         el('span', { className: 'step-badge' }, `#${item.playlist_index || globalIdx + 1}`),
-                        el('span', { className: 'playlist-sub-title', title: item.title }, item.title)
+                        el('span', { className: 'playlist-sub-title', title: item.title }, item.title),
+                        waitingNote(item)
                       ),
                       el('div', { className: 'list-right' }, ...makeItemActions(item, globalIdx))
                     ),
@@ -2755,7 +2689,7 @@
               'div',
               { className: 'compact-row' },
               el('span', { className: 'step-badge' }, String(idx + 1).padStart(2, '0')),
-              el('span', { className: 'compact-title', title: item.title }, item.title),
+              el('span', { className: 'compact-title', title: item.title }, item.title, waitingNote(item)),
               el('span', { className: 'muted-note', style: { width: '130px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.format_summary),
               el('div', { className: 'list-right', style: { width: '170px', justifyContent: 'flex-end' } }, ...makeItemActions(item, globalIdx))
             )
@@ -2779,6 +2713,7 @@
                 ),
                 el('div', { className: 'list-title', title: item.title, style: { marginBottom: '2px' } }, item.title),
                 el('div', { className: 'list-sub', style: { marginBottom: '8px' } }, item.format_summary),
+                waitingNote(item),
                 el('div', { className: 'list-right' }, ...makeItemActions(item, globalIdx))
               )
             )
@@ -2802,7 +2737,8 @@
                   'div',
                   { className: 'list-main' },
                   el('div', { className: 'list-title', title: item.title }, item.title),
-                  el('div', { className: 'list-sub', title: `${item.format_summary} · ${item.directory || 'App folder'}` }, `${item.format_summary} · ${item.directory || 'App folder'}`)
+                  el('div', { className: 'list-sub', title: `${item.format_summary} · ${item.directory || 'App folder'}` }, `${item.format_summary} · ${item.directory || 'App folder'}`),
+                  waitingNote(item)
                 )
               ),
               el('div', { className: 'list-right' }, ...makeItemActions(item, globalIdx))
@@ -2867,6 +2803,15 @@
   }
 
   // ---------- Setup Tab ----------
+  function renderYtDlpUpdate() {
+    const yt = (state.connected && state.server.ytdlp) || null;
+    if (!$('ytdlp-update') || !$('ytdlp-status')) return;
+    $('ytdlp-update').disabled = !yt || yt.updating;
+    $('ytdlp-update').textContent = yt && yt.updating ? 'Updating…' : 'Update yt-dlp';
+    const version = yt && yt.version ? `yt-dlp ${yt.version}${yt.outdated ? ' is getting old. Update it if downloads fail.' : ''}` : '';
+    $('ytdlp-status').textContent = yt ? [version, yt.message].filter(Boolean).join(' · ') : '';
+  }
+
   function renderSetupTab(errMessage) {
     const list = $('tools-list');
     const msg = $('setup-message');
@@ -2900,6 +2845,7 @@
       );
     }
 
+    renderYtDlpUpdate();
     if (state.connected) {
       msg.textContent = state.managed
         ? `Connected automatically via Native Messaging on 127.0.0.1:${state.port}.`
@@ -2940,7 +2886,7 @@
         cookiesBrowser: state.dl.cookiesBrowser,
         youtubeSupport: state.dl.youtubeSupport,
       };
-      if (['extension', 'chrome', 'edge'].includes(state.dl.cookiesBrowser)) {
+      if (usesExtensionCookies(state.dl)) {
         const txt = await exportCookiesForUrls([targetUrl]);
         if (txt) reqBody.cookiesTxt = txt;
       }
@@ -3009,7 +2955,7 @@
       items,
       expandedPlaylist: true,
     };
-    if (['extension', 'chrome', 'edge'].includes(state.dl.cookiesBrowser)) {
+    if (usesExtensionCookies(state.dl)) {
       const cookieUrls = [state.playlist.sourceUrl, ...entries.slice(0, 3).map((e) => e.url)].filter(Boolean);
       const txt = await exportCookiesForUrls(cookieUrls);
       if (txt) payload.cookiesTxt = txt;
@@ -3162,7 +3108,7 @@
   async function deletePlaylistFiles(playlistId) {
     try {
       const res = await apiRequest('POST', '/playlist/delete-files', { playlist_id: playlistId });
-      showToast(`Removed ${res.jobs_removed || 0} item(s) and deleted ${res.files_deleted || 0} file(s) from disk.`);
+      showToast(`Removed ${res.jobs_removed || 0} item(s) and moved ${res.files_deleted || 0} file(s) to the Recycle Bin.`);
       await pollStateOnce(true);
     } catch (e) {
       showToast(e.message);
@@ -3211,7 +3157,7 @@
   async function deleteJobFile(jobId) {
     try {
       const res = await apiRequest('POST', '/jobs/delete-file', { job_id: jobId });
-      showToast(res.deleted ? `Deleted ${res.deleted} file(s) from disk.` : 'Entry removed (no remaining files found on disk).');
+      showToast(res.deleted ? `Moved ${res.deleted} file(s) to the Recycle Bin.` : 'Entry removed. Its files were already gone.');
       await pollStateOnce(true);
     } catch (e) {
       showToast(e.message);
@@ -3403,13 +3349,22 @@
       btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
     });
 
+    $('save-preset')?.addEventListener('click', async () => {
+      const name = $('preset-name').value.trim();
+      if (!name) {
+        showToast('Type a name for the preset first.');
+        return;
+      }
+      if (await changePresets('/presets/save', { name, settings: state.dl }, `Saved "${name}".`)) $('preset-name').value = '';
+    });
+
     const bindField = (id, key, isCheckbox = false) => {
       const node = $(id);
       if (!node) return;
       const ev = isCheckbox || node.tagName === 'SELECT' ? 'change' : 'input';
       node.addEventListener(ev, () => {
         state.dl[key] = isCheckbox ? node.checked : node.value;
-        if (key === 'audioFormat') syncDownloaderControlsFromState();
+        if (key === 'audioFormat' || key === 'sponsorblock') syncDownloaderControlsFromState();
         renderCommandPreview();
         scheduleSavePreferences();
       });
@@ -3436,6 +3391,9 @@
     bindField('clipEnd', 'clipEnd');
     bindField('cookiesBrowser', 'cookiesBrowser');
     bindField('youtubeSupport', 'youtubeSupport', true);
+    bindField('splitChapters', 'splitChapters', true);
+    bindField('skipDownloaded', 'skipDownloaded', true);
+    bindField('extraArgs', 'extraArgs');
 
     document.querySelectorAll('[data-tpl]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -3663,6 +3621,15 @@
       });
     });
 
+    $('finished-search')?.addEventListener('input', (e) => {
+      state.finishedSearch = e.target.value;
+      renderFinishedTab(true);
+    });
+    $('finished-sort')?.addEventListener('change', (e) => {
+      state.finishedSort = e.target.value;
+      renderFinishedTab(true);
+    });
+
     $('clear-finished-btn')?.addEventListener('click', async () => {
       try {
         await apiRequest('POST', '/jobs/clear-completed', {});
@@ -3698,7 +3665,7 @@
     $('delete-filtered-btn')?.addEventListener('click', async () => {
       try {
         const res = await apiRequest('POST', '/jobs/delete-files', { status: state.finishedFilter });
-        showToast(`Removed ${res.jobs_removed || 0} item(s) and deleted ${res.files_deleted || 0} file(s) from disk.`);
+        showToast(`Removed ${res.jobs_removed || 0} item(s) and moved ${res.files_deleted || 0} file(s) to the Recycle Bin.`);
         await pollStateOnce(true);
       } catch (e) {
         showToast(e.message);
@@ -3770,8 +3737,28 @@
       applyAppSettings({ ...state.app, keepRunningInBackground: e.target.checked }, true);
     });
 
+    $('set-notifications')?.addEventListener('change', (e) => {
+      applyAppSettings({ ...state.app, notifications: e.target.checked }, true);
+    });
+    $('set-speed-limit')?.addEventListener('change', (e) => {
+      applyAppSettings({ ...state.app, speedLimitMb: e.target.value }, true);
+      e.target.value = String(state.app.speedLimitMb);
+    });
+    $('set-auto-retries')?.addEventListener('change', (e) => {
+      applyAppSettings({ ...state.app, autoRetries: e.target.value }, true);
+      e.target.value = String(state.app.autoRetries);
+    });
+
     // Setup controls
     $('refresh-setup')?.addEventListener('click', () => establishConnection());
+    $('ytdlp-update')?.addEventListener('click', async () => {
+      try {
+        await apiRequest('POST', '/ytdlp/update', {});
+      } catch (e) {
+        showToast(e.message);
+      }
+      await pollStateOnce(false);
+    });
     $('connect-manual')?.addEventListener('click', async () => {
       const k = ($('connectionKey')?.value || '').trim();
       if (!k) {
@@ -3866,6 +3853,18 @@
     }
 
     await establishConnection();
+    await showRightClickError();
+  }
+
+  // The background worker has no window, so it leaves the reason for a failed right-click download here.
+  async function showRightClickError() {
+    if (typeof chrome === 'undefined' || !chrome.storage?.session) return;
+    const { rightClickError } = await chrome.storage.session.get('rightClickError');
+    if (!rightClickError) return;
+    await chrome.storage.session.remove('rightClickError');
+    await chrome.action.setBadgeText({ text: '' });
+    await chrome.action.setTitle({ title: chrome.runtime.getManifest().action.default_title });
+    showToast(rightClickError);
   }
 
   init();

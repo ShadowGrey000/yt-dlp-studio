@@ -10,9 +10,12 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::config::{self, AppSettings, SavedPreferences, UiPreferences, APP_ID};
-use crate::model::normalize_directory;
+use crate::model::{archive_file, normalize_directory};
+use crate::presets;
 use crate::runner::{JobManager, JobStatus};
+use crate::subscriptions::{SubscriptionChange, SubscriptionManager};
 use crate::tools::detect_tools;
+use crate::updater::YtDlpUpdater;
 
 const MAX_BODY: usize = 2_097_152;
 
@@ -29,6 +32,8 @@ pub struct AppState {
     pub prefs_rev: AtomicU64,
     pub sync_mode_rev: AtomicU64,
     pub jobs: Arc<JobManager>,
+    pub subscriptions: SubscriptionManager,
+    pub updater: YtDlpUpdater,
     pub started_at: Instant,
     native_clients: Mutex<HashMap<String, Instant>>,
     pref_sequences: Mutex<HashMap<String, i64>>,
@@ -38,8 +43,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(root: PathBuf, data_dir: PathBuf, port: u16, token: String, background: bool) -> Self {
+        let jobs = JobManager::new_with_data_dir(root.clone(), Some(data_dir.clone()));
         Self {
-            jobs: Arc::new(JobManager::new_with_data_dir(root.clone(), Some(data_dir.clone()))),
+            subscriptions: SubscriptionManager::new(data_dir.clone(), jobs.clone()),
+            updater: YtDlpUpdater::new(root.clone()),
+            jobs: Arc::new(jobs),
             root,
             data_dir,
             port,
@@ -103,7 +111,14 @@ impl AppState {
         {
             return false;
         }
-        if self.jobs.has_active_job() || self.jobs.is_queue_running() {
+        // Scheduled downloads and subscriptions only work while this service runs.
+        let waiting = self.jobs.has_scheduled() || self.subscriptions.any_enabled();
+        if self.jobs.has_active_job()
+            || self.jobs.is_queue_running()
+            || waiting
+            || self.subscriptions.is_checking()
+            || self.updater.status().updating
+        {
             *self.closed_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return false;
         }
@@ -234,6 +249,27 @@ fn reply_json(req: Request, status: u16, data: Value, permitted: bool) {
         }
     }
     let _ = req.respond(resp);
+}
+
+/// Answers with the value, or with the message as a 400 error.
+fn reply_result(req: Request, result: Result<Value, String>, permitted: bool) {
+    match result {
+        Ok(value) => reply_json(req, 200, value, permitted),
+        Err(message) => reply_json(req, 400, json!({"error": message}), permitted),
+    }
+}
+
+/// Forgets which items were downloaded. The downloaded files stay.
+fn clear_download_archive(data_dir: &Path) -> Result<(), String> {
+    for audio in [false, true] {
+        match std::fs::remove_file(archive_file(data_dir, audio)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("Could not clear the download history: {e}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn check_auth(req: &Request, state: &AppState) -> Result<(), (u16, Value)> {
@@ -369,6 +405,9 @@ fn handle_request(mut req: Request, state: &AppState) {
                     "app_settings_rev": state.app_settings_rev.load(Ordering::SeqCst),
                     "prefs_rev": state.prefs_rev.load(Ordering::SeqCst),
                     "sync_mode_rev": state.sync_mode_rev.load(Ordering::SeqCst),
+                    "ytdlp": state.updater.status(),
+                    "subscriptions": state.subscriptions.list(),
+                    "subscriptions_checking": state.subscriptions.is_checking(),
                 }),
                 permitted,
             );
@@ -404,10 +443,7 @@ fn handle_request(mut req: Request, state: &AppState) {
                         state.app_settings_rev.fetch_add(1, Ordering::SeqCst);
                         state.prefs_rev.fetch_add(1, Ordering::SeqCst);
                         let cfg = config::load_app_settings_for_scope(&state.data_dir, source);
-                        state.jobs.set_max_concurrent(cfg.max_concurrent);
-                        state
-                            .jobs
-                            .set_max_concurrent_processing(cfg.max_concurrent_processing);
+                        state.jobs.apply_app_settings(&cfg);
                         reply_json(req, 200, json!({"ok": true, "syncSettings": synced}), permitted);
                     }
                     Err(e) => reply_json(req, 500, json!({"error": e}), permitted),
@@ -444,10 +480,7 @@ fn handle_request(mut req: Request, state: &AppState) {
                     current = parsed;
                 }
                 current.sanitize();
-                state.jobs.set_max_concurrent(current.max_concurrent);
-                state
-                    .jobs
-                    .set_max_concurrent_processing(current.max_concurrent_processing);
+                state.jobs.apply_app_settings(&current);
                 match config::save_app_settings_for_scope(&state.data_dir, scope, &current) {
                     Ok(()) => {
                         if config::load_sync_settings(&state.data_dir)
@@ -610,6 +643,14 @@ fn handle_request(mut req: Request, state: &AppState) {
                     seqs.insert(client, seq);
                 }
 
+                let mut settings = settings;
+                if scope.eq_ignore_ascii_case("extension") && !settings.is_empty() {
+                    // The extension is updated separately. An older one does not know the newer options and must
+                    // not erase them from the synced settings.
+                    for (key, value) in config::load_preferences_for_scope(&state.data_dir, scope).settings {
+                        settings.entry(key).or_insert(value);
+                    }
+                }
                 let prefs = SavedPreferences {
                     settings,
                     urls,
@@ -646,6 +687,99 @@ fn handle_request(mut req: Request, state: &AppState) {
                 }
                 Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
             },
+        },
+        (Method::Post, "/preview") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => match state.jobs.preview_media(&data) {
+                Ok(preview) => reply_json(req, 200, json!(preview), permitted),
+                Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            },
+        },
+        (Method::Post, "/ytdlp/update") => {
+            let result = if state.jobs.has_active_job() {
+                Err("Wait for the active downloads to finish, then update yt-dlp.".to_string())
+            } else {
+                state.updater.start_update()
+            };
+            reply_result(req, result.map(|()| json!({"ok": true})), permitted);
+        }
+        (Method::Post, "/archive/clear") => {
+            let result = clear_download_archive(&state.data_dir);
+            reply_result(req, result.map(|()| json!({"ok": true})), permitted);
+        }
+        (Method::Get, "/presets") => {
+            reply_json(req, 200, json!({"presets": presets::load(&state.data_dir)}), permitted);
+        }
+        (Method::Post, "/presets/save") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let result = match data.get("settings") {
+                    Some(Value::Object(settings)) => presets::save(&state.data_dir, name, settings),
+                    _ => Err("Missing settings.".to_string()),
+                };
+                reply_result(req, result.map(|p| json!({"presets": p})), permitted);
+            }
+        },
+        (Method::Post, "/presets/delete") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let result = presets::delete(&state.data_dir, name);
+                reply_result(req, result.map(|p| json!({"presets": p})), permitted);
+            }
+        },
+        (Method::Post, "/subscriptions/add") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                const DEFAULT_INTERVAL_HOURS: u64 = 12;
+                let url = data.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let hours = data
+                    .get("intervalHours")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(DEFAULT_INTERVAL_HOURS);
+                let settings = data.get("settings").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let result = state.subscriptions.add(url, &settings, hours);
+                if result.is_ok() {
+                    state.subscriptions.check_due();
+                }
+                reply_result(req, result.map(|s| json!(s)), permitted);
+            }
+        },
+        (Method::Post, "/subscriptions/update") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let result = serde_json::from_value::<SubscriptionChange>(Value::Object(data))
+                    .map_err(|_| "Invalid subscription settings.".to_string())
+                    .and_then(|change| state.subscriptions.update(&id, &change));
+                reply_result(req, result.map(|()| json!({"ok": true})), permitted);
+            }
+        },
+        (Method::Post, "/subscriptions/remove") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let result = state.subscriptions.remove(id);
+                reply_result(req, result.map(|()| json!({"ok": true})), permitted);
+            }
+        },
+        (Method::Post, "/subscriptions/check") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let id = data.get("id").and_then(|v| v.as_str());
+                let result = state.subscriptions.request_check(id);
+                reply_result(req, result.map(|()| json!({"ok": true})), permitted);
+            }
+        },
+        (Method::Post, "/queue/schedule") => match read_json_body(&mut req) {
+            Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),
+            Ok(data) => {
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let start_at = data.get("startAt").and_then(|v| v.as_u64());
+                let result = state.jobs.schedule_queue_item(id, start_at);
+                reply_result(req, result.map(|()| json!({"ok": true})), permitted);
+            }
         },
         (Method::Post, "/playlist/cancel") => match read_json_body(&mut req) {
             Err((code, msg)) => reply_json(req, code, json!({"error": msg}), permitted),

@@ -34,6 +34,14 @@ pub struct AppSettings {
     pub auto_switch_to_active: bool,
     #[serde(rename = "keepRunningInBackground")]
     pub keep_running_in_background: bool,
+    /// Show a Windows notification when downloads finish.
+    pub notifications: bool,
+    /// Limit for each download in MB/s. Zero means no limit.
+    #[serde(rename = "speedLimitMb")]
+    pub speed_limit_mb: f32,
+    /// How often a download is tried again after a temporary problem.
+    #[serde(rename = "autoRetries")]
+    pub auto_retries: usize,
 }
 
 impl Default for AppSettings {
@@ -49,6 +57,9 @@ impl Default for AppSettings {
             auto_start_queue: false,
             auto_switch_to_active: false,
             keep_running_in_background: true,
+            notifications: true,
+            speed_limit_mb: 0.0,
+            auto_retries: 2,
         }
     }
 }
@@ -71,6 +82,11 @@ impl AppSettings {
         }
         self.max_concurrent = self.max_concurrent.clamp(1, 32);
         self.max_concurrent_processing = self.max_concurrent_processing.clamp(1, 16);
+        if !self.speed_limit_mb.is_finite() {
+            self.speed_limit_mb = 0.0;
+        }
+        self.speed_limit_mb = self.speed_limit_mb.clamp(0.0, 1000.0);
+        self.auto_retries = self.auto_retries.min(5);
     }
 }
 
@@ -187,6 +203,18 @@ pub fn save_raw_config_merge(path: &Path, updates: Map<String, Value>) -> Result
         fs::rename(&tmp, path).map_err(|e| format!("Could not replace config file: {e}"))?;
     }
     Ok(())
+}
+
+/// Writes `value` next to `path` first, so a crash never leaves a half-written file behind.
+pub fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    let describe = |e: std::io::Error| format!("Could not save {}: {e}", path.display());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(describe)?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, text).map_err(describe)?;
+    std::fs::rename(&temp, path).map_err(describe)
 }
 
 pub fn generate_token() -> String {

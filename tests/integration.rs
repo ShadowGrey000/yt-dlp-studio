@@ -201,6 +201,8 @@ fn test_app_settings_and_queue_operations() {
 
 #[test]
 fn test_delete_temp_and_unicode_files() {
+    // Keeps test files out of the user's Recycle Bin.
+    std::env::set_var(yt_dlp_studio::file_ops::PERMANENT_DELETE_ENV, "1");
     use yt_dlp_studio::runner::JobManager;
 
     let temp_dir = std::env::temp_dir().join(format!("ytdlp-studio-cleanup-{}", uuid::Uuid::new_v4()));
@@ -726,4 +728,101 @@ fn test_playlist_items_queue_titles_and_fetch_endpoint_validation() {
 
     server.stop();
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_presets_subscriptions_and_schedule_endpoints() {
+    let port = free_port();
+    let temp_dir = std::env::temp_dir().join(format!("ytdlp-studio-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let token = config::load_or_create_token(&temp_dir).unwrap();
+    // No tools in this folder, so nothing can start by accident.
+    let state = Arc::new(AppState::new(temp_dir.clone(), temp_dir.clone(), port, token.clone(), true));
+    let mut server = RunningServer::start(state.clone()).expect("start http server");
+    let post = |path: &str, body: Value| -> Result<Value, u16> {
+        match ureq::post(&format!("http://127.0.0.1:{port}{path}"))
+            .set("X-YTDLP-Token", &token)
+            .timeout(Duration::from_secs(5))
+            .send_json(body)
+        {
+            Ok(response) => Ok(response.into_json().unwrap()),
+            Err(ureq::Error::Status(code, _)) => Err(code),
+            Err(e) => panic!("{path}: {e}"),
+        }
+    };
+
+    // Presets keep the format but not the clip of one particular video.
+    let settings = json!({"resolution": "720", "clipStart": "5"});
+    assert_eq!(post("/presets/save", json!({"name": " ", "settings": settings})), Err(400));
+    post("/presets/save", json!({"name": "Phone", "settings": settings})).unwrap();
+    let saved = post("/presets/save", json!({"name": "phone", "settings": settings})).unwrap();
+    assert_eq!(saved["presets"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["presets"][0]["settings"]["resolution"], "720");
+    assert_eq!(saved["presets"][0]["settings"]["clipStart"], "");
+    let left = post("/presets/delete", json!({"name": "phone"})).unwrap();
+    assert_eq!(left["presets"], json!([]));
+
+    // A queued item can be scheduled and unscheduled.
+    let added = post("/queue/add", json!({"urls": ["https://example.com/v"]})).unwrap();
+    let id = added["ids"][0].clone();
+    post("/queue/schedule", json!({"id": id, "startAt": 4_000_000_000u64})).unwrap();
+    assert_eq!(state.jobs.list_queue()[0].start_at, Some(4_000_000_000));
+    assert!(!state.ready_to_close());
+    post("/queue/schedule", json!({"id": id, "startAt": null})).unwrap();
+    assert!(!state.jobs.has_scheduled());
+    assert_eq!(post("/queue/schedule", json!({"id": "missing"})), Err(400));
+
+    assert_eq!(post("/subscriptions/add", json!({"url": "file:///c:/x"})), Err(400));
+    let sub = post("/subscriptions/add", json!({"url": "https://example.com/c", "intervalHours": 0})).unwrap();
+    assert_eq!(sub["interval_hours"], 1);
+    post("/subscriptions/update", json!({"id": sub["id"], "enabled": false})).unwrap();
+    assert!(!state.subscriptions.any_enabled());
+    post("/subscriptions/remove", json!({"id": sub["id"]})).unwrap();
+    assert!(state.subscriptions.list().is_empty());
+
+    std::fs::write(temp_dir.join("downloaded-video.txt"), "youtube abc").unwrap();
+    post("/archive/clear", json!({})).unwrap();
+    assert!(!temp_dir.join("downloaded-video.txt").exists());
+
+    // Options that could run a program never reach yt-dlp.
+    let risky = json!({"urls": ["https://example.com/v"], "extraArgs": "--exec calc"});
+    assert_eq!(post("/queue/add", risky.clone()), Err(400));
+    assert_eq!(post("/start", risky), Err(400));
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_older_extension_keeps_newer_synced_settings() {
+    let port = free_port();
+    let temp_dir = std::env::temp_dir().join(format!("ytdlp-studio-oldext-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let token = config::load_or_create_token(&temp_dir).unwrap();
+    let state = Arc::new(AppState::new(config::app_root_dir(), temp_dir.clone(), port, token.clone(), true));
+    let mut server = RunningServer::start(state).expect("start http server");
+    let save = |scope: &str, settings: Value| {
+        ureq::post(&format!("http://127.0.0.1:{port}/preferences?scope={scope}"))
+            .set("X-YTDLP-Token", &token)
+            .send_json(json!({"settings": settings}))
+            .expect("save preferences");
+    };
+
+    save("desktop", json!({"resolution": "720", "skipDownloaded": true}));
+    save("extension", json!({"resolution": "1080"}));
+
+    let settings = config::load_preferences_for_scope(&temp_dir, "desktop").settings;
+    assert_eq!(settings["resolution"], "1080");
+    assert_eq!(settings["skipDownloaded"], true);
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_extension_lists_the_same_sponsor_categories() {
+    let script = include_str!("../extension/shared.js");
+    for (id, label) in yt_dlp_studio::model::SPONSOR_CATEGORIES {
+        assert!(script.contains(&format!("['{id}', '{label}']")), "{id} is missing from extension/shared.js");
+    }
 }

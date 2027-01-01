@@ -178,6 +178,11 @@
                   <button type="button" class="preset-btn" data-preset="mp3">MP3 + cover</button>
                   <button type="button" class="preset-btn" data-preset="1080">1080p + subtitles</button>
                 </div>
+                <div class="chip-row" id="user-preset-row"></div>
+                <div class="input-action">
+                  <input type="text" id="preset-name" maxlength="40" aria-label="Name for a new preset" placeholder="Name for a new preset">
+                  <button type="button" class="btn sm" id="save-preset">Save current settings</button>
+                </div>
               </div>
               <div id="video-fields">
                 <div class="field-row-2">
@@ -337,6 +342,9 @@
                   <label class="check-row"><input type="checkbox" id="subtitles"><span>Embed subtitles</span></label>
                 </div>
                 <label class="check-row" style="margin-top:7px"><input type="checkbox" id="sponsorblock"><span>Remove sponsored segments (SponsorBlock)</span></label>
+                <div class="check-grid sponsor-categories" id="sponsor-categories" hidden></div>
+                <label class="check-row" style="margin-top:7px"><input type="checkbox" id="splitChapters"><span>Also save every chapter as its own file</span></label>
+                <label class="check-row" style="margin-top:7px"><input type="checkbox" id="skipDownloaded"><span>Skip what I already downloaded</span></label>
                 <div class="field" style="margin-top:8px">
                   <label for="subtitleLang">Subtitle languages</label>
                   <input type="text" id="subtitleLang" value="en.*,en" placeholder="e.g. en.*,en">
@@ -366,6 +374,11 @@
                   <input type="checkbox" id="youtubeSupport" checked>
                   <span>YouTube compatibility (--remote-components ejs:github)</span>
                 </label>
+                <div class="field" style="margin-top:8px">
+                  <label for="extraArgs">Extra options <span class="muted-note">optional</span></label>
+                  <input type="text" id="extraArgs" spellcheck="false" maxlength="2048" placeholder="e.g. --proxy socks5://127.0.0.1:1080 -N 4">
+                  <span class="muted-note">Options that run programs or touch other files are blocked.</span>
+                </div>
               </div>
             </div>
           </div>
@@ -460,11 +473,20 @@
             <button type="button" class="preset-btn" data-filter="failed">Failed (0)</button>
             <button type="button" class="preset-btn" data-filter="stopped">Stopped (0)</button>
           </div>
-          <div class="chip-row">
+          <div class="chip-row" id="finished-bulk">
             <button type="button" class="btn accent-outline sm" id="resume-stopped-btn" hidden>Resume Stopped</button>
             <button type="button" class="btn sm" id="redownload-failed-btn" hidden>Redownload Failed</button>
             <button type="button" class="btn danger sm" id="delete-filtered-btn">Delete All Files</button>
           </div>
+        </div>
+
+        <div class="input-action" style="margin-bottom:10px">
+          <input type="search" id="finished-search" aria-label="Search finished downloads" placeholder="Search by title, playlist, link or folder…">
+          <select id="finished-sort" style="flex:0 0 130px" aria-label="Sort finished downloads">
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="title">Title A to Z</option>
+          </select>
         </div>
 
         <div id="finished-container"></div>
@@ -591,6 +613,19 @@
             <div class="stack" style="gap:7px">
               <label class="check-row"><input type="checkbox" id="set-auto-switch"><span>Switch to Active Downloads automatically when starting a download</span></label>
               <label class="check-row"><input type="checkbox" id="set-keep-bg" checked><span>Finish active downloads invisibly in the background when closing the app</span></label>
+              <label class="check-row"><input type="checkbox" id="set-notifications" checked><span>Show a Windows notification when downloads finish</span></label>
+              <div class="field-row-2">
+                <div class="field">
+                  <label for="set-speed-limit">Speed limit (MB/s)</label>
+                  <input type="number" id="set-speed-limit" min="0" max="1000" step="0.1" value="0">
+                  <span class="muted-note">Per download. 0 means no limit.</span>
+                </div>
+                <div class="field">
+                  <label for="set-auto-retries">Automatic retries</label>
+                  <input type="number" id="set-auto-retries" min="0" max="5" step="1" value="2">
+                  <span class="muted-note">After temporary errors such as a lost connection.</span>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -616,6 +651,10 @@
               <span class="pill accent" id="engine-version">NATIVE RUST</span>
             </div>
             <div id="tools-list"></div>
+            <div class="inline-bar">
+              <span class="muted-note" id="ytdlp-status"></span>
+              <button type="button" class="btn sm" id="ytdlp-update" disabled>Update yt-dlp</button>
+            </div>
             <p class="muted-note" id="setup-message" style="margin-top:8px">Checking local helper…</p>
           </div>
 
@@ -712,6 +751,7 @@
     </div>
   </div>
 
+  <script src="shared.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -1,0 +1,31 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: yt-dlp Studio version
+      description: For example 4.2.0. If yt-dlp itself fails, add its version from Setup & Extension.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version, and browser if you use the extension
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the site or link if you can share it.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: Copy the activity log of the download if there is one. Remove cookies, connection keys, folder names and private links.
+    validations:
+      required: true

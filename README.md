@@ -1,4 +1,4 @@
-# yt-dlp Studio v4.1.1 (Native Rust Edition)
+# yt-dlp Studio v4.2.0 (Native Rust Edition)
 
 A **100% native Rust** desktop GUI, decoupled headless download engine, queue & playlist manager, and Chrome/Edge Manifest V3 companion extension for [`yt-dlp`](https://github.com/yt-dlp/yt-dlp). Generate PowerShell/CMD commands or run pipelined concurrent downloads & FFmpeg post-processing with playlist selection/grouping, live progress, clipping, subtitles, SponsorBlock, and live browser cookie forwarding—with **zero browser window dependency** and **no Python runtime required for the app**.
 
@@ -33,6 +33,30 @@ Without a command: download the ZIP from the [latest release](https://github.com
 | <img src="Pics/extensions.png" alt="Chrome and Edge Extension Popup" width="100%"> | <img src="Pics/finished%20downloads.png" alt="Finished Downloads with Grouped Playlist Card" width="100%"> |
 | **App Settings (Sync, Themes & Limits)** | **Setup & Extension Diagnostics** |
 | <img src="Pics/app%20setting.png" alt="App Settings — Themes, Sync, and Concurrency Limits" width="100%"> | <img src="Pics/setup.png" alt="Setup and Extension Native Host Diagnostics" width="100%"> |
+
+## What’s New in v4.2.0
+
+**New**
+
+- **Preview:** See the picture, title, length, qualities and estimated sizes before you download, and click a quality to choose it.
+- **Subscriptions:** Follow channels and playlists. New videos are downloaded automatically with the settings you had when you subscribed.
+- **Scheduled downloads:** Start a download at a set time, such as 02:00. The service waits in the background, also when the window is closed.
+- **Right-click download:** In Chrome and Edge, right-click a link, page or video and choose **Download with yt-dlp Studio**.
+- **Tray icon and notifications:** The tray icon shows what is running and can pause, stop or quit. Windows tells you when downloads finish.
+- **Update yt-dlp in the app:** **Setup** shows its version and updates it with one click.
+- **Clear errors:** A failed download says what went wrong and what to do about it. Temporary problems are retried automatically.
+- **Skip what you already downloaded:** Run a playlist again to get only its new videos.
+- **Your own presets**, an **Extra options** box for other yt-dlp options, a **speed limit**, all **SponsorBlock** categories, and one file per **chapter**.
+- **Search and sort** finished downloads, and **drop links** on the window.
+- **Start with Windows** (off by default), so schedules and subscriptions keep working after a restart.
+
+**Fixed**
+
+- **Delete File** only removes files that yt-dlp created for that download, and moves finished files to the Recycle Bin. It could pick up other files that appeared in the folder during the download.
+- Turning off **Finish active downloads in the background** now stops downloads when you close the window. It had no effect before.
+- A download that was running during a crash or power cut is still listed afterwards, ready to resume.
+
+After updating, open **Setup & Extension**, click **Add to Chrome** or **Add to Edge**, and reload the extension to get its new version.
 
 ## What’s New in v4.1.1
 
@@ -83,24 +107,37 @@ tools/yt-dlp.exe + tools/ffmpeg.exe + tools/ffprobe.exe + tools/deno.exe
 
 | File / Folder | Purpose |
 | --- | --- |
-| `Cargo.toml` / `build.rs` | Rust crate configuration (`v4.1.1`) and Windows icon/version resource embedding (`studio.ico`). |
+| `Cargo.toml` / `build.rs` | Rust crate configuration (`v4.2.0`) and Windows icon/version resource embedding (`studio.ico`). |
 | `src/main.rs` | Main entry point (`yt-dlp-studio.exe`) launching the decoupled GUI client, `--background` service, `--connect-extension`, and `--disconnect-extension`. |
 | `src/bin/native_host.rs` | Console stdio entry point (`yt-dlp-studio-native-host.exe`) invoked by Chrome/Edge Native Messaging. |
-| `src/gui.rs` | Native `egui`/`eframe` desktop interface (all 6 tabs, playlist picker modal, grouped playlist cards, 4 view modes, bottom process bar, modals, and toasts). |
+| `src/gui/` | Native `egui`/`eframe` desktop interface. `mod.rs` holds the app state and navigation; each tab has its own file (`downloader.rs`, `queue.rs`, `active.rs`, `finished.rs`, `subscriptions.rs`, `settings.rs`, `setup.rs`), next to the shared cards, dialogs and widgets. |
+| `src/tray.rs` | Tray icon, its menu, and Windows notifications. |
+| `src/drop_target.rs` | Links and text dropped on the window. |
 | `src/service_client.rs` | Background-polled HTTP client connecting the desktop GUI process to the headless local service. |
 | `src/theme.rs` | 5 built-in themes + live font size, UI zoom, and layout density engine. |
 | `src/icons.rs` | Custom vector-painted `egui::Painter` icons (DPI-independent, zero missing Unicode glyphs). |
 | `src/model.rs` | Settings schema, presets, URL & playlist detection, strict validation, argv builder, PowerShell/CMD quoting, and `.bat` script generator. |
 | `src/runner.rs` | Multi-job & queue scheduler, pipelined download/FFmpeg concurrency, `--flat-playlist` fetcher, playlist group controls, session persistence, and disk file cleanup. |
+| `src/diagnose.rs` | Turns yt-dlp errors into a reason and a suggested fix, and decides which are worth retrying. |
+| `src/media_preview.rs` | Title, picture, qualities and sizes for the preview. |
+| `src/subscriptions.rs` | Followed channels and playlists (`subscriptions.json`). |
+| `src/schedule.rs` | Start times of scheduled downloads. |
+| `src/presets.rs` | The user's own presets (`presets.json`). |
+| `src/extra_args.rs` | Checks the **Extra options** box against a list of allowed yt-dlp options. |
+| `src/updater.rs` | yt-dlp version and in-app update. |
+| `src/file_ops.rs` | Moves deleted files to the Recycle Bin. |
+| `src/autostart.rs` | The optional **Start with Windows** entry. |
 | `src/server.rs` | Local authenticated HTTP API (`127.0.0.1:9876`) serving both the desktop GUI and browser extension. |
 | `src/config.rs` | Atomic `%LOCALAPPDATA%\yt-dlp-studio\connection.json` storage for tokens, synced/separate preferences, and app settings. |
 | `src/tools.rs` | Automatic discovery of `yt-dlp`, `ffmpeg`, `ffprobe`, and `deno` in `tools\` or on `PATH`. |
 | `src/extension_reg.rs` | Chrome & Edge Native Messaging registry registration (`com.ytdlp.studio`) and one-click extension bundle extraction/browser launch. |
 | `src/native_host.rs` | Chrome/Edge 4-byte length-prefixed JSON stdio Native Messaging host. |
 | `src/lock.rs` | Named single-instance file locks (`app.lock`, `gui.lock`) and existing-window focus handoff. |
-| `extension/` | Unpacked Manifest V3 browser extension source (`manifest.json`, `popup.html`, `styles.css`, `app.js`, `icons/`). |
-| `yt-dlp-chrome-extension.zip` | Packaged Manifest V3 browser extension archive for distribution & one-click setup. |
+| `extension/` | Unpacked Manifest V3 browser extension source (`manifest.json`, `popup.html`, `styles.css`, `app.js`, `background.js` for the right-click menu, `shared.js` for both, `icons/`). |
+| `yt-dlp-chrome-extension.zip` | The files of `extension/`, which one-click setup installs. Rebuild it when they change; CI compares the two. |
 | `tests/integration.rs` | Unit, HTTP API, playlist parsing/grouping, pipelined concurrency, synced/separate settings, cookie privacy, and cleanup tests. |
+| `tests/engine.rs` | Runs the download engine against a stand-in for yt-dlp (`tests/fixtures/fake_ytdlp.rs`). |
+| `.github/workflows/ci.yml` | Runs the tests and checks the extension on every push and pull request. |
 | `native-settings.json` | Allowed Chrome/Edge extension ID for Native Messaging. |
 | `tools/download-tools.cmd` | Downloads standalone `yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe`, and `deno.exe` into `tools\`. |
 
@@ -147,6 +184,9 @@ cargo test
 ## Runtime Data & Security
 
 - User settings, appearance preferences, and the local authentication token are stored in `%LOCALAPPDATA%\yt-dlp-studio\connection.json` (overrideable via `YTDLP_STUDIO_DATA` and `YTDLP_STUDIO_PORT`).
+- The same folder holds `session-state.json` (queue and history), `presets.json`, `subscriptions.json`, and `downloaded-video.txt` / `downloaded-audio.txt`, which list what **Skip what I already downloaded** skips.
+- **Extra options** accepts only known options. Those that run programs, load plugins or read and write other files are refused.
+- The background service exits when it has nothing left to do. Scheduled downloads and active subscriptions keep it running. **Start with Windows** adds one entry to your user's `Run` registry key, and uninstalling removes it.
 - **Never commit or share `connection.json` or your connection key.**
 - The previous Python v3.2.1 edition is preserved on git branch/tag `backup-python-v3.2.1`.
 

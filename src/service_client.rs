@@ -7,7 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{AppSettings, SavedPreferences};
+use crate::media_preview::MediaPreview;
 use crate::runner::{JobSnapshot, JobStatus, PlaylistFetchResult, QueueItemSummary};
+use crate::subscriptions::Subscription;
+use crate::updater::YtDlpStatus;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -28,6 +31,9 @@ pub struct ServiceStateSnapshot {
     pub app_settings_rev: u64,
     pub prefs_rev: u64,
     pub sync_mode_rev: u64,
+    pub ytdlp: YtDlpStatus,
+    pub subscriptions: Vec<Subscription>,
+    pub subscriptions_checking: bool,
 }
 
 impl Default for ServiceStateSnapshot {
@@ -49,6 +55,9 @@ impl Default for ServiceStateSnapshot {
             app_settings_rev: 0,
             prefs_rev: 0,
             sync_mode_rev: 0,
+            ytdlp: YtDlpStatus::default(),
+            subscriptions: Vec::new(),
+            subscriptions_checking: false,
         }
     }
 }
@@ -316,6 +325,20 @@ impl ServiceClient {
             .map_err(|(_, m)| m)?;
         serde_json::from_value::<PlaylistFetchResult>(res)
             .map_err(|e| format!("Invalid playlist response: {e}"))
+    }
+
+    /// Posts a command whose only useful answer is whether it worked.
+    pub fn command(&self, path: &str, body: Value) -> Result<(), String> {
+        let result = self.post_json(path, body).map(|_| ()).map_err(|(_, e)| e);
+        self.wake_poller();
+        result
+    }
+
+    pub fn preview_media(&self, payload: &Map<String, Value>) -> Result<MediaPreview, String> {
+        let answer = self
+            .post_json_with_timeout("/preview", Value::Object(payload.clone()), Duration::from_secs(90))
+            .map_err(|(_, e)| e)?;
+        serde_json::from_value(answer).map_err(|e| format!("Invalid response: {e}"))
     }
 
     pub fn cancel_playlist(&self, playlist_id: &str) -> (usize, usize) {

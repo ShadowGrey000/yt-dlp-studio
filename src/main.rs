@@ -5,14 +5,16 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use yt_dlp_studio::config;
 use yt_dlp_studio::extension_reg;
 use yt_dlp_studio::gui;
 use yt_dlp_studio::lock::{focus_existing_gui_window, SingleInstanceLock};
+use yt_dlp_studio::runner::FinishedReport;
 use yt_dlp_studio::server::{AppState, RunningServer};
 use yt_dlp_studio::service_client::ServiceClient;
+use yt_dlp_studio::tray::{Tray, TrayCommand};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -121,6 +123,35 @@ fn ensure_background_service(data_dir: &Path, port: u16) -> Result<String, Strin
     ))
 }
 
+fn tray_tooltip(state: &AppState) -> String {
+    let mut parts = Vec::new();
+    for (count, label) in [
+        (state.jobs.downloading_count(), "downloading"),
+        (state.jobs.processing_count(), "processing"),
+        (state.jobs.queue_count(), "in queue"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {label}"));
+        }
+    }
+    if parts.is_empty() {
+        "yt-dlp Studio".to_string()
+    } else {
+        format!("yt-dlp Studio: {}", parts.join(", "))
+    }
+}
+
+/// Title and text of the notification shown when downloads are done.
+fn describe_report(report: &FinishedReport) -> (String, String) {
+    match (report.finished, report.failed) {
+        (1, 0) => ("Download finished".to_string(), report.last_title.clone()),
+        (n, 0) => (format!("{n} downloads finished"), format!("Last: {}", report.last_title)),
+        (0, 1) => ("Download failed".to_string(), format!("{}\n{}", report.last_title, report.last_error)),
+        (0, n) => (format!("{n} downloads failed"), report.last_error.clone()),
+        (n, f) => (format!("{n} finished, {f} failed"), report.last_error.clone()),
+    }
+}
+
 fn run_background_service(root: std::path::PathBuf, data_dir: std::path::PathBuf, port: u16) {
     // Retry briefly in case a previous background instance is in the middle of shutting down.
     let mut service_lock = None;
@@ -152,10 +183,7 @@ fn run_background_service(root: std::path::PathBuf, data_dir: std::path::PathBuf
     let state = Arc::new(AppState::new(root, data_dir.clone(), port, token, true));
 
     let app_settings = config::load_app_settings(&data_dir);
-    state.jobs.set_max_concurrent(app_settings.max_concurrent);
-    state
-        .jobs
-        .set_max_concurrent_processing(app_settings.max_concurrent_processing);
+    state.jobs.apply_app_settings(&app_settings);
     state
         .jobs
         .set_auto_start_queue(app_settings.auto_start_queue);
@@ -168,8 +196,52 @@ fn run_background_service(root: std::path::PathBuf, data_dir: std::path::PathBuf
         }
     };
 
-    // Pure headless service loop: NEVER disrupted by opening or closing the GUI window!
+    state.updater.refresh_version();
+
+    const TICK: Duration = Duration::from_millis(250);
+    const SUBSCRIPTION_CHECK_EVERY: Duration = Duration::from_secs(20);
+    let mut tray = Tray::show("yt-dlp Studio");
+    let mut last_subscription_check: Option<Instant> = None;
+
+    // Service loop. Opening or closing the desktop window does not affect it.
     loop {
+        let mut quit = false;
+        if let Some((tray, commands)) = &mut tray {
+            tray.set_tooltip(&tray_tooltip(&state));
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    TrayCommand::Open => state.open_gui_requested.store(true, Ordering::SeqCst),
+                    TrayCommand::StartQueue => state.jobs.start_queue(),
+                    TrayCommand::PauseQueue => state.jobs.pause_queue(),
+                    TrayCommand::StopAll => state.jobs.cancel_all(),
+                    TrayCommand::Quit => quit = true,
+                }
+            }
+            if let Some(report) = state.jobs.take_finished_report() {
+                if config::load_app_settings(&state.data_dir).notifications {
+                    let (title, text) = describe_report(&report);
+                    tray.notify(&title, &text, report.failed > 0);
+                }
+            }
+        }
+        if quit {
+            state.exiting.store(true, Ordering::SeqCst);
+            yt_dlp_studio::lock::close_gui_window();
+            state.jobs.cancel_all();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while state.jobs.has_active_job() && Instant::now() < deadline {
+                thread::sleep(TICK);
+            }
+            break;
+        }
+
+        // Starts scheduled downloads and retries that have become due.
+        state.jobs.process_queue();
+        if last_subscription_check.is_none_or(|t| t.elapsed() >= SUBSCRIPTION_CHECK_EVERY) {
+            last_subscription_check = Some(Instant::now());
+            state.subscriptions.check_due();
+        }
+
         if state.open_gui_requested.swap(false, Ordering::SeqCst) {
             if !focus_existing_gui_window() {
                 let _ = spawn_detached_self("--gui", false);
@@ -179,9 +251,10 @@ fn run_background_service(root: std::path::PathBuf, data_dir: std::path::PathBuf
             state.exiting.store(true, Ordering::SeqCst);
             break;
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(TICK);
     }
 
+    drop(tray);
     state.jobs.save_session_state();
     server.stop();
 }

@@ -563,6 +563,7 @@ button:disabled, input:disabled, select:disabled {
 /* INPUTS & FIELDS */
 input[type="text"],
 input[type="password"],
+input[type="search"],
 input[type="number"],
 select,
 textarea {
@@ -1702,4 +1703,27 @@ textarea {
 
 .playlist-sub-title.muted {
   color: var(--muted);
+}
+
+/* HINTS, PRESETS AND SPONSORBLOCK CATEGORIES */
+.job-hint {
+  font-size: 11px;
+  color: var(--amber);
+  margin: 2px 0 6px;
+  overflow-wrap: anywhere;
+}
+
+.user-preset {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.user-preset .link-btn {
+  color: var(--muted);
+  padding: 2px 4px;
+}
+
+.sponsor-categories {
+  margin: 6px 0 2px 20px;
 }

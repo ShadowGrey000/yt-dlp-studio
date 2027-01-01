@@ -192,6 +192,7 @@ pub enum TabIcon {
     Active,
     Finished,
     Queue,
+    Subscriptions,
     Settings,
     Extension,
 }
@@ -228,6 +229,23 @@ pub fn paint_tab_icon(painter: &egui::Painter, c: Pos2, size: f32, color: Color3
                     stroke,
                 );
             }
+        }
+        TabIcon::Subscriptions => {
+            // Bell
+            let bell = [
+                Pos2::new(c.x - s, c.y + s * 0.5),
+                Pos2::new(c.x - s * 0.7, c.y + s * 0.1),
+                Pos2::new(c.x - s * 0.6, c.y - s * 0.55),
+                Pos2::new(c.x, c.y - s * 1.05),
+                Pos2::new(c.x + s * 0.6, c.y - s * 0.55),
+                Pos2::new(c.x + s * 0.7, c.y + s * 0.1),
+                Pos2::new(c.x + s, c.y + s * 0.5),
+                Pos2::new(c.x - s, c.y + s * 0.5),
+            ];
+            for pair in bell.windows(2) {
+                painter.line_segment([pair[0], pair[1]], stroke);
+            }
+            painter.circle_filled(Pos2::new(c.x, c.y + s * 0.95), 1.6, color);
         }
         TabIcon::Settings => {
             // Sliders icon (2 lines with knobs)

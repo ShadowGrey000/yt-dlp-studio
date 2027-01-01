@@ -1,6 +1,6 @@
 [package]
 name = "yt-dlp-studio"
-version = "4.1.1"
+version = "4.2.0"
 edition = "2021"
 description = "Native Rust desktop UI, local authenticated helper, and Chrome/Edge Native Messaging host for yt-dlp"
 license-file = "LICENSE"
@@ -33,15 +33,34 @@ rfd = "0.15"
 arboard = "3"
 fs2 = "0.4"
 which = "7"
-image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png"] }
 open = "5"
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# COM, for links dropped on the window. The same versions egui already uses.
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+windows-core = "0.58"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
